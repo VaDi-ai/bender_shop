@@ -46,9 +46,9 @@ export const PRICE_MENU_NODES: Record<string, PriceNode> = {
   accessories: { title: 'Аксессуары', parent: 'root' },
 }
 
-export const CLIENT_GREETING = 'Привет! 👋 Добро пожаловать в Bender Shop!'
-
-const CLIENT_WELCOME_TEXT = [
+export const DEFAULT_CLIENT_WELCOME_TEXT = [
+  'Привет! 👋 Добро пожаловать в Bender Shop!',
+  '',
   '🛍 У нас можно купить технику по лучшим ценам — iPhone, MacBook, PlayStation, Dyson и многое другое.',
   '',
   '📍 Мы работаем:',
@@ -59,8 +59,12 @@ const CLIENT_WELCOME_TEXT = [
   'Актуальные цены — по кнопке «ПРАЙС» ниже.',
 ].join('\n')
 
-export function buildClientWelcome(includeGreeting = true): PriceMenuPage {
-  const text = includeGreeting ? `${CLIENT_GREETING}\n\n${CLIENT_WELCOME_TEXT}` : CLIENT_WELCOME_TEXT
+export function getClientWelcomeText(store: PriceMenuStore = getPriceMenuStore()): string {
+  return store.snapshot().welcomeText ?? DEFAULT_CLIENT_WELCOME_TEXT
+}
+
+export function buildClientWelcome(): PriceMenuPage {
+  const text = getClientWelcomeText()
   return { text, reply_markup: { inline_keyboard: [
     [{ text: 'ПРАЙС', callback_data: 'price:client:root' }],
   ] } }

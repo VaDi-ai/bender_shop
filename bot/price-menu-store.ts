@@ -3,15 +3,19 @@ import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 
 export type PriceNode = { title: string; parent: string; children?: string[]; text?: string }
-export type PriceMenuData = { version: 1; revision: number; nodes: Record<string, PriceNode> }
+export type PriceMenuData = { version: 1; revision: number; welcomeText?: string; nodes: Record<string, PriceNode> }
 export type PriceMenuChange =
   | { action: 'add'; id: string; value: string }
-  | { action: 'title' | 'text'; id: string; value: string }
+  | { action: 'title' | 'text' | 'welcome'; id: string; value: string }
   | { action: 'delete'; id: string }
 
 function validate(data: PriceMenuData): void {
   if (data.version !== 1 || !Number.isSafeInteger(data.revision) || data.revision < 0
     || !data.nodes || typeof data.nodes !== 'object' || !Object.prototype.hasOwnProperty.call(data.nodes, 'root')) throw new Error('Некорректный файл прайса')
+  if (data.welcomeText !== undefined && (typeof data.welcomeText !== 'string'
+    || !data.welcomeText.trim() || data.welcomeText.length > 3500)) {
+    throw new Error('Приветствие должно содержать от 1 до 3500 символов.')
+  }
   const entries = Object.entries(data.nodes)
   if (entries.length > 250) throw new Error('В меню может быть не больше 250 разделов')
   for (const [id, node] of entries) {
@@ -51,7 +55,10 @@ export class PriceMenuStore {
     if (!Object.prototype.hasOwnProperty.call(data.nodes, change.id)) throw new Error('Раздел уже удалён')
     const node = data.nodes[change.id]!
     let result = change.id
-    if (change.action === 'add') {
+    if (change.action === 'welcome') {
+      if (change.id !== 'root') throw new Error('Приветствие относится к главному меню.')
+      data.welcomeText = change.value
+    } else if (change.action === 'add') {
       const id = 'n_' + randomBytes(8).toString('hex')
       data.nodes[id] = { title: change.value.trim(), parent: change.id }
       node.children = [...(node.children ?? []), id]

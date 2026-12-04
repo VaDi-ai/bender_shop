@@ -21,6 +21,28 @@ describe('persistent manual menu', () => {
     expect(defaults.apple).toEqual({ title: 'Apple', parent: 'root' })
     expect(JSON.parse(fs.readFileSync(file + '.bak', 'utf8')).revision).toBe(2)
   })
+  it('adds a welcome to an existing v1 file and preserves category edits across restarts', () => {
+    const original = new PriceMenuStore(file, defaults)
+    original.change({ action: 'text', id: 'apple', value: 'Сохранённый прайс' }, 0)
+    const previous = original.snapshot()
+    expect(previous.welcomeText).toBeUndefined()
+    const store = new PriceMenuStore(file, defaults)
+    const welcome = '👋 Добрый день!\n\nЦены <сегодня> & завтра'
+    store.change({ action: 'welcome', id: 'root', value: welcome }, 1)
+    expect(() => store.change({ action: 'welcome', id: 'root', value: 'Устаревший текст' }, 1)).toThrow('уже изменилось')
+    expect(new PriceMenuStore(file, defaults).snapshot()).toEqual({ ...previous, revision: 2, welcomeText: welcome })
+    expect(JSON.parse(fs.readFileSync(file + '.bak', 'utf8'))).toEqual(previous)
+  })
+  it('rejects out-of-range and blank greetings without replacing the saved greeting', () => {
+    const store = new PriceMenuStore(file, defaults)
+    store.change({ action: 'welcome', id: 'root', value: 'a'.repeat(3500) }, 0)
+    const previous = store.snapshot()
+    for (const value of ['', ' \n ', 'x'.repeat(3501)]) {
+      expect(() => store.change({ action: 'welcome', id: 'root', value }, 1)).toThrow('3500')
+    }
+    expect(store.snapshot()).toEqual(previous)
+    expect(new PriceMenuStore(file, defaults).snapshot()).toEqual(previous)
+  })
   it('rejects stale writes and deletion including changes from another administrator', () => {
     const store = new PriceMenuStore(file, defaults)
     store.change({ action: 'text', id: 'apple', value: 'Saved' }, 0)

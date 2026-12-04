@@ -449,6 +449,7 @@
         <button class="hub-tile" data-hub="promos"><span class="ht-n">Акции</span><span class="ht-s" id="tilePromos">—</span></button>
         <button class="hub-tile" data-hub="team"><span class="ht-n">Доступы</span><span class="ht-s" id="tileTeam">—</span></button>
         <button class="hub-tile" data-hub="analytics"><span class="ht-n">Аналитика</span><span class="ht-s" id="tileAnalytics">—</span></button>
+        <button class="hub-tile" data-hub="welcome"><span class="ht-n">Приветствие бота</span><span class="ht-s">Сообщение после /start</span></button>
         <button class="hub-tile" data-hub="broadcasts"><span class="ht-n">Рассылки</span><span class="ht-s" id="tileBroadcasts">—</span></button>
         <button class="hub-tile" data-hub="segments"><span class="ht-n">Сегменты</span><span class="ht-s" id="tileSegments">—</span></button>
         <button class="hub-tile" data-hub="aiagent"><span class="ht-n">AI Агент</span><span class="ht-s" id="tileAiAgent">—</span></button>
@@ -457,6 +458,21 @@
         <button class="hub-tile" data-hub="preorder"><span class="ht-n">Предзаказ</span><span class="ht-s" id="tilePreorder">—</span></button>
         <button class="hub-tile" data-hub="promovpn"><span class="ht-n">Интерактивные акции</span><span class="ht-s" id="tilePromoVpn">—</span></button>
         <button class="hub-tile" data-hub="jobs"><span class="ht-n">Фоновые задачи</span><span class="ht-s" id="tileJobs">—</span></button>
+      </div>
+
+      <div class="hub-page" id="hub-welcome" style="display:none">
+        <div class="card">
+          <label for="welcomeText">Текст приветствия</label>
+          <textarea class="inp" id="welcomeText" rows="9" maxlength="3500" aria-describedby="welcomeHint" disabled></textarea>
+          <div class="hint" id="welcomeHint">До 3500 символов. Под сообщением бот добавит кнопку «ПРАЙС».</div>
+          <details id="welcomeConflict" hidden>
+            <summary>Посмотреть действующий текст</summary>
+            <div class="mt" id="welcomeCurrent" style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
+          </details>
+          <button type="button" class="btn b-main" id="welcomeSave" disabled>Сохранить</button>
+          <button type="button" class="btn b-nt" id="welcomeReload" style="display:none">Загрузить действующий текст</button>
+          <div class="mt" id="welcomeStatus" role="status" aria-live="polite"></div>
+        </div>
       </div>
 
       <div class="hub-page" id="hub-promos" style="display:none">
@@ -1715,6 +1731,7 @@
       promos: ['Акции', 'Скидки на витрине и пауза продаж.'],
       team: ['Доступы', 'Кто заходит в админку и с какими правами.'],
       analytics: ['Аналитика', 'Продажи и покупатели.'],
+      welcome: ['Приветствие бота', 'Покупатель увидит этот текст после /start.'],
       broadcasts: ['Рассылки', 'Сообщения покупателям в бот.'],
       segments: ['Сегменты', 'Группы клиентов для рассылок и аналитики.'],
       aiagent: ['AI Агент', 'Как Бендер отвечает покупателям: режим и ночное расписание.'],
@@ -1730,6 +1747,7 @@
       if (!page) return
       document.getElementById('hubGrid').style.display = 'none'
       document.querySelectorAll('.hub-page').forEach(el => { el.style.display = el === page ? '' : 'none' })
+      if (id === 'welcome' && !welcomeBusy && (welcomeRevision === null || welcomeText.value === welcomeSaved)) loadWelcome()
       const [title, sub] = HUB_TITLES[id] || ['Ещё', '']
       document.getElementById('moreTitle').textContent = title
       document.getElementById('moreSub').textContent = sub
@@ -1742,6 +1760,76 @@
       }
       document.getElementById('main').scrollTo({ top: 0 })
     }
+
+    const welcomeText = document.getElementById('welcomeText')
+    const welcomeSave = document.getElementById('welcomeSave')
+    const welcomeReload = document.getElementById('welcomeReload')
+    const welcomeStatus = document.getElementById('welcomeStatus')
+    const welcomeConflict = document.getElementById('welcomeConflict')
+    let welcomeRevision = null
+    let welcomeSaved = ''
+    let welcomeBusy = false
+
+    function updateWelcomeControls() {
+      welcomeText.disabled = welcomeBusy || welcomeRevision === null
+      welcomeSave.disabled = welcomeText.disabled || !welcomeText.value.trim() || welcomeText.value === welcomeSaved
+      welcomeReload.disabled = welcomeBusy
+    }
+
+    async function loadWelcome() {
+      welcomeBusy = true
+      updateWelcomeControls()
+      welcomeStatus.textContent = 'Загрузка…'
+      const r = await api('/settings/bot-welcome').catch(() => null)
+      if (r && r.ok) {
+        welcomeRevision = r.data.revision
+        welcomeSaved = r.data.text
+        welcomeText.value = welcomeSaved
+        welcomeStatus.textContent = ''
+        welcomeConflict.hidden = true
+        welcomeReload.style.display = 'none'
+        welcomeSave.textContent = 'Сохранить'
+      } else {
+        welcomeStatus.textContent = r?.data?.error || 'Не удалось загрузить приветствие.'
+        welcomeReload.style.display = ''
+      }
+      welcomeBusy = false
+      updateWelcomeControls()
+    }
+
+    welcomeText.addEventListener('input', () => {
+      if (welcomeConflict.hidden) welcomeStatus.textContent = ''
+      updateWelcomeControls()
+    })
+    welcomeReload.addEventListener('click', loadWelcome)
+    welcomeSave.addEventListener('click', async () => {
+      welcomeBusy = true
+      updateWelcomeControls()
+      welcomeStatus.textContent = 'Сохранение…'
+      const r = await api('/settings/bot-welcome', {
+        method: 'PUT', body: JSON.stringify({ text: welcomeText.value, revision: welcomeRevision }),
+      }).catch(() => null)
+      if (r && r.ok) {
+        welcomeRevision = r.data.revision
+        welcomeSaved = r.data.text
+        welcomeStatus.textContent = 'Сохранено. Новое приветствие уже в боте.'
+        welcomeConflict.hidden = true
+        welcomeReload.style.display = 'none'
+        welcomeSave.textContent = 'Сохранить'
+      } else if (r?.status === 409) {
+        welcomeRevision = r.data.revision
+        welcomeSaved = r.data.text
+        document.getElementById('welcomeCurrent').textContent = welcomeSaved
+        welcomeConflict.hidden = false
+        welcomeReload.style.display = ''
+        welcomeSave.textContent = 'Сохранить мой вариант'
+        welcomeStatus.textContent = 'Другой администратор обновил прайс или приветствие. Ваш текст остался в поле.'
+      } else {
+        welcomeStatus.textContent = r?.data?.error || 'Не удалось сохранить. Попробуйте ещё раз.'
+      }
+      welcomeBusy = false
+      updateWelcomeControls()
+    })
 
     function closeHub() {
       document.querySelectorAll('.hub-page').forEach(el => { el.style.display = 'none' })

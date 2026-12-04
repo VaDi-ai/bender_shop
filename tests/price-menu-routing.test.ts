@@ -13,7 +13,7 @@ vi.mock('../lib/api-key-store', () => ({ getApiKeyValue: vi.fn().mockResolvedVal
 
 import { prisma } from '../lib/prisma'
 import { setupClientHandlers } from '../webhooks/telegram'
-import { CLIENT_GREETING, buildClientWelcome, buildPriceMenuPage, buildQuickEntry } from '../bot/price-menu'
+import { buildClientWelcome, buildPriceMenuPage, buildQuickEntry, getPriceMenuStore } from '../bot/price-menu'
 
 const BOT = { id: 100, is_bot: true as const, first_name: 'Test', username: 'test_bot', can_join_groups: true, can_read_all_group_messages: false, supports_inline_queries: false }
 const USER = { id: 777000333, is_bot: false, first_name: 'Buyer' }
@@ -53,7 +53,7 @@ beforeEach(() => {
   vi.mocked(prisma.client.create).mockResolvedValue(client as never)
   vi.mocked(prisma.message.create).mockResolvedValue({ id: 1 } as never)
 })
-afterEach(() => vi.unstubAllEnvs())
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs() })
 
 describe('price menu integrated before CRM handlers (all services mocked)', () => {
   it.each(['/start', '/start@test_bot', '/start shop', '/start startapp=shop'])('existing buyer receives the price-only greeting on %s', async text => {
@@ -61,12 +61,27 @@ describe('price menu integrated before CRM handlers (all services mocked)', () =
     await bot.handleUpdate(textUpdate(text))
     const replies = api.mock.calls.filter(c => c[0] === 'sendMessage' && c[1].chat_id === USER.id).map(c => c[1])
     expect(replies).toHaveLength(2)
-    expect(replies[0]).toMatchObject({ text: CLIENT_GREETING, reply_markup: { remove_keyboard: true } })
-    expect(replies[1]).toMatchObject(buildClientWelcome(false))
-    expect(replies.map(r => r.text).join('\n\n')).toBe(buildClientWelcome().text)
+    expect(replies[0]).toMatchObject({ text: 'Главное меню', reply_markup: { remove_keyboard: true } })
+    expect(replies[1]).toMatchObject(buildClientWelcome())
     expect(prisma.client.create).not.toHaveBeenCalled()
     expect(prisma.message.create).toHaveBeenCalledWith({ data: { clientId: 8, direction: 'in', text, source: 'telegram' } })
     expect(downstream).not.toHaveBeenCalled()
+  })
+
+  it.each(['Только цены 👍', 'Д'.repeat(3400) + '\n📍 Адрес'])('keeps the complete custom welcome next to ПРАЙС on /start and Назад', async welcomeText => {
+    const store = getPriceMenuStore()
+    vi.spyOn(store, 'snapshot').mockReturnValue({ ...store.snapshot(), welcomeText })
+    const { bot, api } = makeBot()
+    await bot.handleUpdate(textUpdate('/start'))
+    const replies = api.mock.calls.filter(c => c[0] === 'sendMessage' && c[1].chat_id === USER.id).map(c => c[1])
+    expect(replies[0].reply_markup).toEqual({ remove_keyboard: true })
+    const expected = { text: welcomeText, reply_markup: { inline_keyboard: [[{ text: 'ПРАЙС', callback_data: 'price:client:root' }]] } }
+    expect(replies[1]).toMatchObject(expected)
+    await bot.handleUpdate({ update_id: 2, callback_query: {
+      id: 'click', from: USER, chat_instance: 'private-chat', data: 'price:client:home',
+      message: { message_id: 77, date: 1, from: BOT, chat: { id: USER.id, type: 'private' }, text: 'Цены' },
+    } } as Update)
+    expect(api.mock.calls.at(-1)?.[1]).toMatchObject(expected)
   })
 
   it.each(['/shop', '/price'])('opens the current price menu from %s', async text => {
@@ -95,8 +110,8 @@ describe('price menu integrated before CRM handlers (all services mocked)', () =
     expect(prisma.client.create).toHaveBeenCalledOnce()
     const replies = api.mock.calls.filter(c => c[0] === 'sendMessage' && c[1].chat_id === USER.id).map(c => c[1])
     expect(replies).toHaveLength(2)
-    expect(replies[0]).toMatchObject({ text: CLIENT_GREETING, reply_markup: { remove_keyboard: true } })
-    expect(replies[1]).toMatchObject(buildClientWelcome(false))
+    expect(replies[0]).toMatchObject({ text: 'Главное меню', reply_markup: { remove_keyboard: true } })
+    expect(replies[1]).toMatchObject(buildClientWelcome())
   })
 
   it('keeps the first-contact CRM creation and adds only the menu to the original greeting', async () => {

@@ -442,6 +442,33 @@ export function adminApiRouter(): Router {
     res.json(req.admin)
   })
 
+  router.get('/settings/bot-welcome', safe(async (_req, res) => {
+    const { getPriceMenuStore, DEFAULT_CLIENT_WELCOME_TEXT } = await import('../bot/price-menu')
+    const { welcomeText, revision } = getPriceMenuStore().snapshot()
+    res.json({ text: welcomeText ?? DEFAULT_CLIENT_WELCOME_TEXT, revision })
+  }))
+
+  router.put('/settings/bot-welcome', safe(async (req, res) => {
+    const { text, revision } = req.body ?? {}
+    if (typeof text !== 'string' || !text.trim() || text.length > 3500) {
+      res.status(422).json({ error: 'Введите приветствие длиной до 3500 символов.' })
+      return
+    }
+    if (!Number.isSafeInteger(revision) || revision < 0) {
+      res.status(422).json({ error: 'Откройте приветствие заново, чтобы загрузить текущую версию.' })
+      return
+    }
+    const { getPriceMenuStore, DEFAULT_CLIENT_WELCOME_TEXT } = await import('../bot/price-menu')
+    const store = getPriceMenuStore()
+    const current = store.snapshot()
+    if (current.revision !== revision) {
+      res.status(409).json({ text: current.welcomeText ?? DEFAULT_CLIENT_WELCOME_TEXT, revision: current.revision })
+      return
+    }
+    store.change({ action: 'welcome', id: 'root', value: text }, revision)
+    res.json({ text, revision: store.snapshot().revision })
+  }))
+
   router.get('/dashboard', safe(dashboard))
 
   // ── Разбор прайсов (PR-6, СТРОГО READ-ONLY) ───────────────────────────────

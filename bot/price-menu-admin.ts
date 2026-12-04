@@ -1,9 +1,9 @@
 import type { Context, Telegraf } from 'telegraf'
 import type { InlineKeyboardButton } from 'telegraf/types'
-import { getPriceMenuStore, type PriceMenuPage } from './price-menu'
+import { getClientWelcomeText, getPriceMenuStore, type PriceMenuPage } from './price-menu'
 import type { PriceMenuStore } from './price-menu-store'
 
-type Input = { action: 'add' | 'title' | 'text'; id: string; revision: number; prompt: number; expires: number }
+type Input = { action: 'add' | 'title' | 'text' | 'welcome'; id: string; revision: number; prompt: number; expires: number }
 
 // Same explicit administrators as the existing legacy bot management panel.
 function canEdit(ctx: Context): boolean {
@@ -18,6 +18,7 @@ function editor(store: PriceMenuStore, requestedId: string): PriceMenuPage {
   const rows: InlineKeyboardButton[][] = (node.children ?? []).map(child => [
     { text: nodes[child]!.title, callback_data: `pm:view:${child}` },
   ])
+  if (id === 'root') rows.unshift([{ text: '👋 Приветствие покупателя', callback_data: 'pm:welcome:root' }])
   rows.push(
     [{ text: '➕ Добавить кнопку', callback_data: `pm:add:${id}` }],
     [{ text: '✏️ Название', callback_data: `pm:title:${id}` }, { text: '📝 Текст прайса', callback_data: `pm:text:${id}` }],
@@ -47,7 +48,7 @@ export function registerPriceMenuAdmin(bot: Telegraf, resolveStore: () => PriceM
       || msg.from?.id !== ctx.botInfo.id || 'forward_origin' in msg) {
       await ctx.answerCbQuery('Управление доступно администратору в личном чате.'); return
     }
-    const match = /^pm:(view|add|title|text|confirm|delete|cancel):([a-z0-9_]+)(?::(\d+))?$/.exec(query.data)
+    const match = /^pm:(view|add|title|text|welcome|confirm|delete|cancel):([a-z0-9_]+)(?::(\d+))?$/.exec(query.data)
     await ctx.answerCbQuery()
     if (!match) return
     const action = match[1]!, id = match[2]!
@@ -60,11 +61,14 @@ export function registerPriceMenuAdmin(bot: Telegraf, resolveStore: () => PriceM
       await ctx.editMessageText(page.text, { reply_markup: page.reply_markup }); return
     }
     let page: PriceMenuPage
-    if (action === 'add' || action === 'title' || action === 'text') {
-      const prompt = action === 'add' ? 'Ответьте на это сообщение названием новой кнопки (до 64 символов).'
+    if (action === 'welcome' && id !== 'root') return
+    if (action === 'add' || action === 'title' || action === 'text' || action === 'welcome') {
+      const prompt = action === 'welcome'
+        ? `Сейчас покупатели видят:\n\n${getClientWelcomeText(store)}\n\nОтветьте на это сообщение новым приветствием (до 3500 символов). Переносы строк и эмодзи сохранятся.`
+        : action === 'add' ? 'Ответьте на это сообщение названием новой кнопки (до 64 символов).'
         : action === 'title' ? 'Ответьте на это сообщение новым названием кнопки (до 64 символов).'
           : 'Ответьте на это сообщение текстом прайса (до 3500 символов). Переносы строк и эмодзи сохранятся. Чтобы очистить текст, отправьте «-».'
-      const sent = await ctx.reply(`${node.title}\n\n${prompt}\nОтмена: /cancel`, {
+      const sent = await ctx.reply(`${action === 'welcome' ? 'Приветствие покупателя' : node.title}\n\n${prompt}\nОтмена: /cancel`, {
         reply_markup: { force_reply: true, selective: true },
       })
       inputs.set(ctx.from.id, { action, id, revision: data.revision, prompt: sent.message_id, expires: Date.now() + 15 * 60_000 })
@@ -90,17 +94,25 @@ export function registerPriceMenuAdmin(bot: Telegraf, resolveStore: () => PriceM
     if (!input) return next()
     if (!canEdit(ctx)) { inputs.delete(ctx.from.id); return next() }
     const text = ctx.message.text
-    if (text.startsWith('/')) {
+    const isReply = ctx.message.reply_to_message?.message_id === input.prompt
+    const cancel = /^\/cancel(?:@\w+)?(?:\s|$)/.test(text)
+    if (text.startsWith('/') && (input.action !== 'welcome' || !isReply || cancel)) {
       inputs.delete(ctx.from.id)
-      if (/^\/cancel(?:@\w+)?(?:\s|$)/.test(text)) { await ctx.reply('Изменение отменено. /price_menu — управление прайсом.'); return }
+      if (cancel) { await ctx.reply('Изменение отменено. /price_menu — управление прайсом.'); return }
       return next()
     }
-    if (ctx.message.reply_to_message?.message_id !== input.prompt) return next()
+    if (!isReply) return next()
     inputs.delete(ctx.from.id)
     if (input.expires < Date.now()) { await ctx.reply('Время ввода истекло. Откройте /price_menu заново.'); return }
     try {
       const store = resolveStore()
       const id = store.change({ action: input.action, id: input.id, value: text }, input.revision)
+      if (input.action === 'welcome') {
+        await ctx.reply(`Приветствие сохранено. Покупатели увидят:\n\n${getClientWelcomeText(store)}`, {
+          reply_markup: { inline_keyboard: [[{ text: 'К управлению прайсом', callback_data: 'pm:view:root' }]] },
+        })
+        return
+      }
       const page = editor(store, id)
       await ctx.reply(`Сохранено.\n\n${page.text}`, { reply_markup: page.reply_markup })
     } catch (error) {

@@ -39,7 +39,7 @@ import { encryptClientField, decryptClientField, encryptDate, decryptDate } from
 import log, { safeLog } from '../lib/logger'
 import { Sentry } from '../lib/sentry'
 import { isBotAdmin } from '../lib/bot-admin-access'
-import { CLIENT_GREETING, buildClientWelcome, buildPriceMenuPage, registerPriceMenuHandlers, type PriceMenuPage } from '../bot/price-menu'
+import { buildClientWelcome, buildPriceMenuPage, registerPriceMenuHandlers, type PriceMenuPage } from '../bot/price-menu'
 import { registerPriceMenuAdmin } from '../bot/price-menu-admin'
 
 const CRM_GROUP_ID = Number(process.env.CRM_GROUP_ID)
@@ -1219,9 +1219,9 @@ async function handleClientMessage(
     if (isNewClient || isStart) {
       try {
         // Telegram принимает только одну разметку на сообщение: старую
-        // reply-клавиатуру снимаем приветствием, а кнопку прайса шлём отдельно.
-        if (isStart) await telegram.sendMessage(from.id, CLIENT_GREETING, Markup.removeKeyboard())
-        const welcome = buildClientWelcome(!isStart)
+        // reply-клавиатуру снимаем отдельно, чтобы весь текст остался с кнопкой.
+        if (isStart) await telegram.sendMessage(from.id, 'Главное меню', Markup.removeKeyboard())
+        const welcome = buildClientWelcome()
         await telegram.sendMessage(from.id, welcome.text, { reply_markup: welcome.reply_markup })
       } catch { /* ignore: user may have blocked bot */ }
     }

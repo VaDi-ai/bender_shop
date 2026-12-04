@@ -43,7 +43,7 @@ describe('manual price editing access and workflow', () => {
     await bot.handleUpdate(text('/price_menu'))
     expect(api.mock.calls[0]![1].text).toContain('Управление прайсом')
   })
-  it.each(['pm:view:root', 'pm:add:root', 'pm:text:apple', 'pm:delete:apple:0'])('denies non-admins: %s', async data => {
+  it.each(['pm:view:root', 'pm:add:root', 'pm:text:apple', 'pm:welcome:root', 'pm:delete:apple:0'])('denies non-admins: %s', async data => {
     const { bot, api } = makeBot()
     await bot.handleUpdate(click(data, 300))
     expect(api.mock.calls.map(c => c[0])).toEqual(['answerCallbackQuery'])
@@ -63,6 +63,26 @@ describe('manual price editing access and workflow', () => {
     await bot.handleUpdate(text('iPhone\n128 GB — 80 000 ₽\n<текст>', 88))
     expect(store.snapshot().nodes.apple!.text).toBe('iPhone\n128 GB — 80 000 ₽\n<текст>')
     expect(api.mock.calls.at(-1)![1].text).toContain('Сохранено.')
+  })
+  it('edits the full customer welcome from the root without changing any prices', async () => {
+    const { bot, api } = makeBot()
+    await bot.handleUpdate(text('/price_menu'))
+    expect(api.mock.calls[0]![1].reply_markup.inline_keyboard.flat()).toContainEqual({ text: '👋 Приветствие покупателя', callback_data: 'pm:welcome:root' })
+    await bot.handleUpdate(click('pm:welcome:root'))
+    expect(api.mock.calls.at(-1)![1].text).toContain('Добро пожаловать')
+    const previous = store.snapshot()
+    const value = 'Наши цены 👋\n\nВыберите раздел'
+    await bot.handleUpdate(text(value, 87))
+    expect(store.snapshot()).toEqual(previous)
+    await bot.handleUpdate(text(value, 88))
+    expect(store.snapshot()).toEqual({ ...previous, revision: 1, welcomeText: value })
+    expect(api.mock.calls.at(-1)![1].text).toContain(value)
+    await bot.handleUpdate(click('pm:welcome:root'))
+    expect(api.mock.calls.at(-1)![1].text).toContain(value)
+    store.change({ action: 'welcome', id: 'root', value: 'Из веб-панели' }, 1)
+    await bot.handleUpdate(text('Из старого запроса', 88))
+    expect(api.mock.calls.at(-1)![1].text).toContain('уже изменилось')
+    expect(store.snapshot().welcomeText).toBe('Из веб-панели')
   })
   it('adds and renames buttons', async () => {
     const { bot } = makeBot()
