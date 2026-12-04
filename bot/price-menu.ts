@@ -46,9 +46,9 @@ export const PRICE_MENU_NODES: Record<string, PriceNode> = {
   accessories: { title: 'Аксессуары', parent: 'root' },
 }
 
+export const CLIENT_GREETING = 'Привет! 👋 Добро пожаловать в Bender Shop!'
+
 const CLIENT_WELCOME_TEXT = [
-  'Привет! 👋 Добро пожаловать в Bender Shop!',
-  '',
   '🛍 У нас можно купить технику по лучшим ценам — iPhone, MacBook, PlayStation, Dyson и многое другое.',
   '',
   '📍 Мы работаем:',
@@ -56,14 +56,14 @@ const CLIENT_WELCOME_TEXT = [
   '   ⏰ Ежедневно с 11:00 до 20:00',
   '',
   '💬 Напишите что вас интересует — ответим быстро!',
-  '🛒 Или откройте каталог по кнопке ниже 👇',
+  'Актуальные цены — по кнопке «ПРАЙС» ниже.',
 ].join('\n')
 
-export function buildClientWelcome(webAppUrl?: string): PriceMenuPage {
-  const rows: InlineKeyboardButton[][] = webAppUrl
-    ? [[{ text: '🛍 Открыть каталог', web_app: { url: webAppUrl } }]] : []
-  rows.push([{ text: 'ПРАЙС', callback_data: 'price:client:root' }])
-  return { text: CLIENT_WELCOME_TEXT, reply_markup: { inline_keyboard: rows } }
+export function buildClientWelcome(includeGreeting = true): PriceMenuPage {
+  const text = includeGreeting ? `${CLIENT_GREETING}\n\n${CLIENT_WELCOME_TEXT}` : CLIENT_WELCOME_TEXT
+  return { text, reply_markup: { inline_keyboard: [
+    [{ text: 'ПРАЙС', callback_data: 'price:client:root' }],
+  ] } }
 }
 
 export function buildQuickEntry(shopUrl: string, adminUrl: string): PriceMenuPage {
@@ -108,7 +108,7 @@ export function buildPriceMenuPage(nodeId: string, home: PriceHomeVariant): Pric
   return { text: `${node.title}\n\n${body}`, reply_markup: { inline_keyboard: rows } }
 }
 
-export function registerPriceMenuHandlers(bot: Telegraf, getQuickHome?: () => PriceMenuPage): void {
+export function registerPriceMenuHandlers(bot: Telegraf, getQuickHome?: (userId: number) => PriceMenuPage | Promise<PriceMenuPage>): void {
   bot.on('callback_query', async (ctx, next) => {
     const query = ctx.callbackQuery
     if (!('data' in query) || !query.data.startsWith('price:')) return next()
@@ -124,7 +124,7 @@ export function registerPriceMenuHandlers(bot: Telegraf, getQuickHome?: () => Pr
     const home = match[1] as PriceHomeVariant
     const nodeId = match[2]!
     const page = nodeId === 'home'
-      ? home === 'client' ? buildClientWelcome(process.env.WEBAPP_URL) : getQuickHome?.()
+      ? home === 'client' ? buildClientWelcome() : await getQuickHome?.(ctx.from.id)
       : buildPriceMenuPage(nodeId, home) ?? buildPriceMenuPage('root', home)
     await ctx.answerCbQuery()
     if (!page) return

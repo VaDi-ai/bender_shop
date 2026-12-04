@@ -36,9 +36,8 @@ function makeBot() {
 afterEach(() => vi.unstubAllEnvs())
 
 describe('static price navigation', () => {
-  it('keeps Mini App buttons and adds a separate ПРАЙС row in both entry points', () => {
-    expect(buildClientWelcome(SHOP).reply_markup.inline_keyboard).toEqual([
-      [{ text: '🛍 Открыть каталог', web_app: { url: SHOP } }],
+  it('shows only ПРАЙС to buyers and keeps staff quick entry', () => {
+    expect(buildClientWelcome().reply_markup.inline_keyboard).toEqual([
       [{ text: 'ПРАЙС', callback_data: 'price:client:root' }],
     ])
     expect(buildQuickEntry(SHOP, ADMIN)).toEqual({ text: 'Быстрый вход:', reply_markup: { inline_keyboard: [
@@ -46,7 +45,6 @@ describe('static price navigation', () => {
       [{ text: 'ПРАЙС', callback_data: 'price:quick:root' }],
       [{ text: '✏️ Управление прайсом', callback_data: 'pm:view:root' }],
     ] } })
-    expect(buildClientWelcome().reply_markup.inline_keyboard).toEqual([[{ text: 'ПРАЙС', callback_data: 'price:client:root' }]])
   })
 
   it('retains the approved root and Apple/Samsung taxonomy', () => {
@@ -100,7 +98,7 @@ describe('Telegram callback transport (fully mocked)', () => {
         api.mockClear()
         await bot.handleUpdate(callback(`price:${home}:${target}`))
         const expected = target === 'home'
-          ? home === 'client' ? buildClientWelcome(SHOP) : buildQuickEntry(SHOP, ADMIN)
+          ? home === 'client' ? buildClientWelcome() : buildQuickEntry(SHOP, ADMIN)
           : buildPriceMenuPage(target, home)!
         expect(api.mock.calls.map(c => c[0])).toEqual(['answerCallbackQuery', 'editMessageText'])
         expect(api.mock.calls[1]![1]).toMatchObject({ chat_id: USER.id, message_id: 42, text: expected.text, reply_markup: expected.reply_markup })

@@ -39,7 +39,7 @@ import { encryptClientField, decryptClientField, encryptDate, decryptDate } from
 import log, { safeLog } from '../lib/logger'
 import { Sentry } from '../lib/sentry'
 import { isBotAdmin } from '../lib/bot-admin-access'
-import { buildClientWelcome, registerPriceMenuHandlers, type PriceMenuPage } from '../bot/price-menu'
+import { CLIENT_GREETING, buildClientWelcome, buildPriceMenuPage, registerPriceMenuHandlers, type PriceMenuPage } from '../bot/price-menu'
 import { registerPriceMenuAdmin } from '../bot/price-menu-admin'
 
 const CRM_GROUP_ID = Number(process.env.CRM_GROUP_ID)
@@ -215,7 +215,9 @@ function sourceLabel(source: string): string {
  */
 export function setupClientHandlers(bot: Telegraf, getQuickHome?: () => PriceMenuPage): void {
   registerPriceMenuAdmin(bot)
-  registerPriceMenuHandlers(bot, getQuickHome)
+  registerPriceMenuHandlers(bot, getQuickHome && (async (userId) =>
+    await isBotAdmin(userId) ? getQuickHome() : buildClientWelcome()
+  ))
   // ── Обработчик нажатий inline-кнопок ────────────────────────────────────────
 
   const ADMIN_ACTION_PREFIXES = ['cp:', 'seg:', 'st:', 'note:', 'hist:', 'card:', 'edit:', 'crm:', 'tags:', 'ai:']
@@ -716,7 +718,7 @@ export function setupClientHandlers(bot: Telegraf, getQuickHome?: () => PriceMen
         if (!client) return ctx.answerCbQuery('Клиент не найден')
 
         if (client.source === 'telegram' && client.externalId) {
-          await ctx.telegram.sendMessage(client.externalId, text)
+          await ctx.telegram.sendMessage(client.externalId, text, Markup.removeKeyboard())
         } else if (client.source === 'avito' && client.externalId) {
           const { sendAvitoMessage } = await import('../lib/avito')
           const avitoChatId = client.externalId.split(':')[1]
@@ -806,14 +808,14 @@ export function setupClientHandlers(bot: Telegraf, getQuickHome?: () => PriceMen
     return ctx.reply('Нет активного редактирования.')
   })
 
-  // ── Команда /shop — открыть Mini App ────────────────────────────────────────
-
-  bot.command('shop', (ctx) => {
-    const webAppUrl = process.env.WEBAPP_URL ?? `http://localhost:${process.env.API_PORT ?? 3000}/shop`
-    return ctx.reply(
-      '🛍️ Добро пожаловать в Bender Shop!',
-      Markup.keyboard([[Markup.button.webApp('🛒 Открыть магазин', webAppUrl)]]).resize(),
-    )
+  // Сохранённая команда /shop тоже открывает действующий прайс.
+  bot.command(['shop', 'price'], async (ctx) => {
+    if (ctx.chat.type !== 'private') return
+    if (ctx.command === 'shop') {
+      await ctx.reply('Теперь цены доступны в прайсе ниже.', Markup.removeKeyboard())
+    }
+    const page = buildPriceMenuPage('root', 'client')!
+    await ctx.reply(page.text, { reply_markup: page.reply_markup })
   })
 
   // ── Заказ из Mini App (web_app_data) ─────────────────────────────────────────
@@ -1213,10 +1215,13 @@ async function handleClientMessage(
       })
     }
 
-    // Повторный /start возвращает вход в магазин и прайс существующему клиенту.
-    if (isNewClient || /^\/start(?:@\w+)?(?:\s|$)/.test(text)) {
+    const isStart = /^\/start(?:@\w+)?(?:\s|$)/.test(text)
+    if (isNewClient || isStart) {
       try {
-        const welcome = buildClientWelcome(process.env.WEBAPP_URL)
+        // Telegram принимает только одну разметку на сообщение: старую
+        // reply-клавиатуру снимаем приветствием, а кнопку прайса шлём отдельно.
+        if (isStart) await telegram.sendMessage(from.id, CLIENT_GREETING, Markup.removeKeyboard())
+        const welcome = buildClientWelcome(!isStart)
         await telegram.sendMessage(from.id, welcome.text, { reply_markup: welcome.reply_markup })
       } catch { /* ignore: user may have blocked bot */ }
     }
@@ -1422,7 +1427,7 @@ async function handleAIResponse(
     // Отправляем клиенту автоматически
     const client = await prisma.client.findUnique({ where: { id: clientId } })
     if (client?.source === 'telegram' && client.externalId) {
-      await telegram.sendMessage(client.externalId, safeAiText)
+      await telegram.sendMessage(client.externalId, safeAiText, Markup.removeKeyboard())
     }
     await prisma.message.create({
       data: { clientId, direction: 'out', text: safeAiText, source: 'telegram' },
@@ -1513,7 +1518,7 @@ async function handleManagerReply(
   if (!client) return
 
   if (client.source === 'telegram' && client.externalId) {
-    await ctx.telegram.sendMessage(client.externalId, text)
+    await ctx.telegram.sendMessage(client.externalId, text, Markup.removeKeyboard())
   } else if (client.source === 'avito' && client.externalId) {
     try {
       const { sendAvitoMessage } = await import('../lib/avito')

@@ -13,7 +13,7 @@ vi.mock('../lib/api-key-store', () => ({ getApiKeyValue: vi.fn().mockResolvedVal
 
 import { prisma } from '../lib/prisma'
 import { setupClientHandlers } from '../webhooks/telegram'
-import { buildClientWelcome, buildQuickEntry } from '../bot/price-menu'
+import { CLIENT_GREETING, buildClientWelcome, buildPriceMenuPage, buildQuickEntry } from '../bot/price-menu'
 
 const BOT = { id: 100, is_bot: true as const, first_name: 'Test', username: 'test_bot', can_join_groups: true, can_read_all_group_messages: false, supports_inline_queries: false }
 const USER = { id: 777000333, is_bot: false, first_name: 'Buyer' }
@@ -56,15 +56,47 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs())
 
 describe('price menu integrated before CRM handlers (all services mocked)', () => {
-  it.each(['/start', '/start@test_bot', '/start shop'])('existing buyer receives the unchanged greeting + Mini App + ПРАЙС on %s', async text => {
+  it.each(['/start', '/start@test_bot', '/start shop', '/start startapp=shop'])('existing buyer receives the price-only greeting on %s', async text => {
     const { bot, api, downstream } = makeBot()
     await bot.handleUpdate(textUpdate(text))
-    const greeting = api.mock.calls.find(c => c[0] === 'sendMessage' && c[1].chat_id === USER.id)
-    const expected = buildClientWelcome(SHOP)
-    expect(greeting?.[1]).toMatchObject({ text: expected.text, reply_markup: expected.reply_markup })
+    const replies = api.mock.calls.filter(c => c[0] === 'sendMessage' && c[1].chat_id === USER.id).map(c => c[1])
+    expect(replies).toHaveLength(2)
+    expect(replies[0]).toMatchObject({ text: CLIENT_GREETING, reply_markup: { remove_keyboard: true } })
+    expect(replies[1]).toMatchObject(buildClientWelcome(false))
+    expect(replies.map(r => r.text).join('\n\n')).toBe(buildClientWelcome().text)
     expect(prisma.client.create).not.toHaveBeenCalled()
     expect(prisma.message.create).toHaveBeenCalledWith({ data: { clientId: 8, direction: 'in', text, source: 'telegram' } })
     expect(downstream).not.toHaveBeenCalled()
+  })
+
+  it.each(['/shop', '/price'])('opens the current price menu from %s', async text => {
+    const { bot, api } = makeBot()
+    await bot.handleUpdate(textUpdate(text))
+    const messages = api.mock.calls.filter(c => c[0] === 'sendMessage').map(c => c[1])
+    expect(messages.at(-1)).toMatchObject(buildPriceMenuPage('root', 'client')!)
+    if (text === '/shop') expect(messages[0].reply_markup).toEqual({ remove_keyboard: true })
+  })
+
+  it.each([false, true])('returns the correct home for a saved staff callback (active staff: %s)', async active => {
+    vi.mocked(prisma.adminUser.findUnique).mockResolvedValue({ isActive: active } as never)
+    const { bot, api } = makeBot()
+    await bot.handleUpdate({ update_id: 2, callback_query: {
+      id: 'click', from: USER, chat_instance: 'private-chat', data: 'price:quick:home',
+      message: { message_id: 77, date: 1, from: BOT, chat: { id: USER.id, type: 'private' }, text: 'Menu' },
+    } } as Update)
+    const expected = active ? buildQuickEntry(SHOP, ADMIN) : buildClientWelcome()
+    expect(api.mock.calls[1]?.[1]).toMatchObject(expected)
+  })
+
+  it('clears a keyboard left by an old /shop before the first CRM record existed', async () => {
+    vi.mocked(prisma.client.findUnique).mockResolvedValue(null)
+    const { bot, api } = makeBot()
+    await bot.handleUpdate(textUpdate('/start'))
+    expect(prisma.client.create).toHaveBeenCalledOnce()
+    const replies = api.mock.calls.filter(c => c[0] === 'sendMessage' && c[1].chat_id === USER.id).map(c => c[1])
+    expect(replies).toHaveLength(2)
+    expect(replies[0]).toMatchObject({ text: CLIENT_GREETING, reply_markup: { remove_keyboard: true } })
+    expect(replies[1]).toMatchObject(buildClientWelcome(false))
   })
 
   it('keeps the first-contact CRM creation and adds only the menu to the original greeting', async () => {
@@ -74,7 +106,7 @@ describe('price menu integrated before CRM handlers (all services mocked)', () =
     expect(prisma.client.create).toHaveBeenCalledOnce()
     expect(prisma.message.create).toHaveBeenCalledOnce()
     expect(api.mock.calls.filter(c => c[0] === 'sendMessage' && c[1].chat_id === USER.id)).toHaveLength(1)
-    expect(api.mock.calls.find(c => c[0] === 'sendMessage' && c[1].chat_id === USER.id)?.[1].reply_markup).toEqual(buildClientWelcome(SHOP).reply_markup)
+    expect(api.mock.calls.find(c => c[0] === 'sendMessage' && c[1].chat_id === USER.id)?.[1].reply_markup).toEqual(buildClientWelcome().reply_markup)
   })
 
   it('does not repeat the welcome for ordinary messages from existing buyers', async () => {
@@ -84,7 +116,7 @@ describe('price menu integrated before CRM handlers (all services mocked)', () =
     expect(prisma.message.create).toHaveBeenCalledOnce()
   })
 
-  it.each(['price:client:root', 'price:client:apple', 'price:client:iphone_13_16', 'price:client:home', 'price:quick:root', 'price:quick:home', 'price:client:unknown'])('navigation bypasses every existing database handler: %s', async data => {
+  it.each(['price:client:root', 'price:client:apple', 'price:client:iphone_13_16', 'price:client:home', 'price:quick:root', 'price:client:unknown'])('navigation bypasses every existing database handler: %s', async data => {
     const { bot, api } = makeBot()
     await bot.handleUpdate({ update_id: 2, callback_query: {
       id: 'click', from: USER, chat_instance: 'private-chat', data,
