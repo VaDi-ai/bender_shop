@@ -667,6 +667,16 @@
     @keyframes attrsShake { 0%, 100% { transform: translateX(0); } 25% { transform: translateX(-5px); } 75% { transform: translateX(5px); } }
     .modal-attrs-section.highlight { animation: attrsShake 0.35s ease; }
 
+    /* Опубликованные строки прайса — каждая со своей ценой и остатком */
+    .modal-variant-list { margin-top: 14px; border-top: 1px solid #1a1a1a; padding-top: 10px; }
+    .mv-title { font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 2px; color: var(--hint); margin-bottom: 8px; }
+    .mv-row { display: flex; align-items: baseline; gap: 8px; width: 100%; text-align: left; background: #141414; border: 1px solid #1f1f1f; border-radius: 8px; padding: 8px 10px; margin-bottom: 6px; color: var(--fg); font-size: 12px; line-height: 1.35; cursor: pointer; }
+    .mv-row.active { border-color: var(--accent); }
+    .mv-name { flex: 1; min-width: 0; }
+    .mv-price { font-family: 'JetBrains Mono', monospace; white-space: nowrap; }
+    .mv-stock { color: var(--hint); font-size: 11px; white-space: nowrap; }
+    .mv-stock.off { color: #ff9500; }
+
     /* Только в открытой модалке: у закрытой .product-modal стоит pointer-events:none,
        но #modalAddBtn перебивал его по специфичности — невидимый футер (z-index 8000)
        перехватывал тапы по таббару и низу «Оформить». Клик по disabled-кнопке
@@ -1349,6 +1359,7 @@
         <div class="modal-product-price" id="modalProductPrice"></div>
 
         <div class="modal-attrs-section" id="modalAttrsSection" style="display:none"></div>
+        <div class="modal-variant-list" id="modalVariantList" style="display:none"></div>
         <div class="modal-attr-hint" id="modalAttrHint">Выберите вариант</div>
 
         <div class="modal-preorder-block" id="modalPreorder" style="display:none"></div>
@@ -1720,6 +1731,9 @@
     let modalProduct       = null
     let modalSelectedAttrs = {}
     let modalActiveVariant = null
+    // Строка прайса, выбранная покупателем вручную (в списке строк). null —
+    // строка не выбрана, тогда действует подбор по совпадению атрибутов.
+    let modalPickedVariantId = null
     let modalPhotos        = []
     let modalPhotoIdx      = 0
 
@@ -1741,16 +1755,8 @@
     function totalWithFee() { const s = subtotal(); return payMethod === 'card' ? s + acquiringFee(s) : s }
     function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;') }
 
-    /**
-     * Отображение значений атрибутов: «2 SIM» показываем как «Dual SIM» —
-     * единообразно со справочником и подписью заявки (lib/format.ts:
-     * displayAttrValue). ТОЛЬКО текст на экране: data-val кнопок, findVariant
-     * и данные БД продолжают жить на «2 SIM».
-     */
-    function displayAttrVal(key, val) {
-      if (key === 'SIM' && String(val).trim().toLowerCase() === '2 sim') return 'Dual SIM'
-      return val
-    }
+    // Значения атрибутов показываем РОВНО как опубликовано в прайсе: подмены
+    // («2 SIM» → «Dual SIM») в витрине больше нет — это был шаблон поверх прайса.
     function photoUrl(fid) { return '/api/banner/' + encodeURIComponent(fid) }
     /** Абсолютный URL (/https), путь CDN (/photos/*.webp), иначе file_id Telegram → /api/banner */
     function resolvePhoto(f) {
@@ -1854,6 +1860,52 @@
 
     // ── Variant helpers ───────────────────────────────────────────────────────
     // ─── PURE-VARIANT-MATCH-START ─────────────────────────────────────────────
+    /**
+     * Ключи и значения атрибутов — ИЗ СТРОК ПРАЙСА. Агрегат товара (product.
+     * attributes) перечисляет и значения, которых нет ни в одной опубликованной
+     * строке, и скрывает те, что есть — это и был «шаблон» поверх прайса.
+     * Порядок — как в данных; написание — ровно опубликованное.
+     */
+    function attributeKeysFromVariants(variants) {
+      const order = [], seen = new Set()
+      for (const v of (variants || [])) {
+        for (const [k, val] of Object.entries(v.attributes || {})) {
+          if (k === 'fullName' || k === 'Регион') continue
+          if (typeof val !== 'string' || !val) continue
+          if (!seen.has(k)) { seen.add(k); order.push(k) }
+        }
+      }
+      return order
+    }
+
+    function attributeValuesFromVariants(variants, key) {
+      const out = [], seen = new Set()
+      for (const v of (variants || [])) {
+        const val = (v.attributes || {})[key]
+        if (typeof val !== 'string' || !val) continue
+        if (!seen.has(val)) { seen.add(val); out.push(val) }
+      }
+      return out
+    }
+
+    /**
+     * Подпись цены: одна опубликованная цена — без «от», несколько разных —
+     * от минимума. «От» поверх единственной цены был шаблоном поверх прайса.
+     */
+    function priceLabel(p) {
+      const hasVariants = p.variants && p.variants.length
+      if (!hasVariants) {
+        const n = Number(p.price)
+        return n === 0 ? { ask: true, text: 'Уточняйте у менеджера', min: 0 } : { ask: false, text: fmt(n) + ' ₽', min: n }
+      }
+      const prices = [...new Set(p.variants.map(v => Number(v.price)).filter(n => n > 0))]
+      if (!prices.length) return { ask: true, text: 'Уточняйте у менеджера', min: 0 }
+      const min = Math.min(...prices)
+      if (prices.length === 1) return { ask: false, text: fmt(min) + ' ₽', min }
+      return { ask: false, text: 'от ' + fmt(min) + ' ₽', min }
+    }
+
+
     // Чистые хелперы матчинга вариантов — юнит-тестируются извлечением этого
     // блока (tests/variant-matching.test.ts). Не обращаться к DOM/глобалам.
     //
@@ -1866,11 +1918,21 @@
       return val == null || val === '' ? null : val
     }
 
+    /**
+     * Ключ СОПОСТАВЛЕНИЯ: регистр и края не важны. В листе встречаются «eSIM»
+     * и «eSim» — это одна и та же позиция, но показывать её нужно ровно так,
+     * как опубликовано. Поэтому сравнение стало регистронезависимым, а само
+     * значение в выводе остаётся исходным (нормализации больше нет).
+     */
+    function attrMatchKey(val) {
+      return String(val == null ? '' : val).trim().toLowerCase()
+    }
+
     /** Совместим ли вариант с выбором: точное равенство ИЛИ пустой ключ. */
     function variantMatchesSelected(v, selected) {
       return Object.keys(selected).every(k => {
         const val = attrValueOf(v, k)
-        return val === null || val === selected[k]
+        return val === null || attrMatchKey(val) === attrMatchKey(selected[k])
       })
     }
 
@@ -1899,7 +1961,7 @@
       for (const v of variants) {
         if (!isBuyable(v)) continue
         if (!variantMatchesSelected(v, selected)) continue
-        const exact = keys.filter(k => attrValueOf(v, k) === selected[k]).length
+        const exact = keys.filter(k => attrMatchKey(attrValueOf(v, k)) === attrMatchKey(selected[k])).length
         if (exact > bestExact) { best = v; bestExact = exact }
       }
       return best
@@ -1931,7 +1993,7 @@
       // выбор «SIM + eSIM» разрешается в пользу варианта С ключом, даже если
       // рядом живёт безключевой собрат с теми же остальными атрибутами
       const selKeys = Object.keys(selected)
-      const exactOf = v => selKeys.filter(k => attrValueOf(v, k) === selected[k]).length
+      const exactOf = v => selKeys.filter(k => attrMatchKey(attrValueOf(v, k)) === attrMatchKey(selected[k])).length
       const maxExact = matching.reduce((m, v) => Math.max(m, exactOf(v)), 0)
       const top = matching.filter(v => exactOf(v) === maxExact)
       const sig = v => keys.map(k => attrValueOf(v, k)).join('␟')
@@ -1970,11 +2032,17 @@
       return []
     }
 
+    /**
+     * Цена товара — по опубликованным строкам, а не по «покупаемым сейчас»:
+     * превью показывает, за сколько позиция опубликована, а наличие видно
+     * отдельно. Ноль цены («уточняйте у менеджера») в минимум не попадает.
+     */
     function minVariantPrice(p) {
       if (!p.variants || !p.variants.length) return Number(p.price)
-      const prices = p.variants.filter(isBuyable).map(v => Number(v.price))
+      const prices = p.variants.map(v => Number(v.price)).filter(n => n > 0)
       return prices.length ? Math.min(...prices) : Number(p.price)
     }
+
 
     function priceDisplay(price, prefix) {
       const n = Number(price)
@@ -2510,51 +2578,6 @@
       renderGrid()
     }
 
-    /**
-     * Значения атрибутов, различающиеся только регистром (в листе встречаются
-     * «eSIM» и «eSim»), схлопываются к самому частому написанию — иначе в модалке
-     * два «одинаковых» чипа, а findVariant сравнивает строки строго (===).
-     * Данные листа не трогаем — нормализация только клиентская, после fetch.
-     */
-    function normalizeAttrCase(products) {
-      for (const p of products) {
-        if (!Array.isArray(p.variants) || !p.variants.length) continue
-        // key → lower(value) → { написание → сколько раз встретилось у вариантов }
-        const counts = {}
-        for (const v of p.variants) {
-          for (const [k, val] of Object.entries(v.attributes || {})) {
-            if (k === 'fullName' || typeof val !== 'string') continue
-            const byCase = (counts[k] ||= {})[val.toLowerCase()] ||= {}
-            byCase[val] = (byCase[val] || 0) + 1
-          }
-        }
-        const canon = {}
-        for (const [k, byLow] of Object.entries(counts)) {
-          canon[k] = {}
-          for (const [low, byCase] of Object.entries(byLow)) {
-            canon[k][low] = Object.entries(byCase).sort((a, b) => b[1] - a[1])[0][0]
-          }
-        }
-        for (const v of p.variants) {
-          for (const k of Object.keys(v.attributes || {})) {
-            const c = canon[k] && canon[k][String(v.attributes[k]).toLowerCase()]
-            if (c) v.attributes[k] = c
-          }
-        }
-        if (p.attributes && typeof p.attributes === 'object') {
-          for (const [k, vals] of Object.entries(p.attributes)) {
-            if (!Array.isArray(vals)) continue
-            const seen = new Set(), out = []
-            for (const val of vals) {
-              const c = (canon[k] && canon[k][String(val).toLowerCase()]) || val
-              if (!seen.has(c)) { seen.add(c); out.push(c) }
-            }
-            p.attributes[k] = out
-          }
-        }
-      }
-    }
-
     // ── Load products ─────────────────────────────────────────────────────────
     async function loadProducts() {
       const grid = document.getElementById('grid')
@@ -2568,7 +2591,6 @@
         ])
         if (!res.ok) throw new Error('HTTP ' + res.status)
         allProducts = await res.json()
-        normalizeAttrCase(allProducts)
         computeBrands()
         renderCatFilterBar()
         renderHome()
@@ -2934,8 +2956,9 @@
 
         // Price
         const hasVariants = p.variants && p.variants.length > 0
-        const minPrice = hasVariants ? minVariantPrice(p) : Number(p.price)
-        const priceText = minPrice === 0 ? 'Уточняйте у менеджера' : (hasVariants ? 'от ' + fmt(minPrice) + ' ₽' : fmt(p.price) + ' ₽')
+        const priceData = priceLabel(p)
+        const minPrice = priceData.min
+        const priceText = priceData.text
 
         // Badge
         // Предзаказ перебивает ручной бейдж: «ХИТ» на товаре, которого нет
@@ -2957,23 +2980,25 @@
 
         // Attr chips — first dimension only, interactive
         let chipsHtml = ''
-        if (p.attributes && typeof p.attributes === 'object') {
-          const attrKeys = Object.keys(p.attributes)
+        {
+          // Ключ и значения чипа — из опубликованных строк, а не из агрегата
+          // товара. Фильтра «только в наличии» больше нет: опубликованная
+          // позиция показывается вся, остаток виден в списке строк.
+          const attrKeys = hasVariants
+            ? attributeKeysFromVariants(p.variants)
+            : Object.keys(p.attributes || {})
           if (attrKeys.length) {
             const ATTR_PRIORITY = ['Память', 'Цвет', 'Экран', 'Размер', 'RAM', 'Связь', 'SIM', 'Чип']
             let key = attrKeys[0]
             for (const preferred of ATTR_PRIORITY) {
-              if (p.attributes[preferred] && Array.isArray(p.attributes[preferred]) && p.attributes[preferred].length > 0) { key = preferred; break }
+              if (attrKeys.includes(preferred)) { key = preferred; break }
             }
-            // Значения без варианта в наличии не показываем вовсе (не серыми) —
-            // p.variants уже только in-stock. Товар без вариантов чипы не фильтрует.
-            let vals = p.attributes[key]
-            if (Array.isArray(vals) && vals.length && hasVariants) {
-              vals = vals.filter(v => p.variants.some(vt => (vt.attributes || {})[key] === v))
-            }
+            const vals = hasVariants
+              ? attributeValuesFromVariants(p.variants, key)
+              : ((p.attributes && p.attributes[key]) || [])
             if (Array.isArray(vals) && vals.length) {
               chipsHtml = `<div class="product-attr-chips">${vals.slice(0, 6).map(v =>
-                `<span class="product-attr-chip" data-pid="${p.id}" data-key="${esc(key)}" data-val="${esc(v)}">${esc(displayAttrVal(key, v))}</span>`
+                `<span class="product-attr-chip" data-pid="${p.id}" data-key="${esc(key)}" data-val="${esc(v)}">${esc(v)}</span>`
               ).join('')}</div>`
             }
           }
@@ -3227,6 +3252,7 @@
       modalProduct       = p
       modalSelectedAttrs = {}
       modalActiveVariant = null
+      modalPickedVariantId = null
       modalPhotoIdx      = 0
 
       // Auto-select attributes with exactly one value — но только когда ключ
@@ -3287,8 +3313,8 @@
           priceEl.textContent = (flag ? flag + ' ' : '') + fmt(modalActiveVariant.price) + ' ₽'
         }
       } else if (p.variants && p.variants.length) {
-        const mp = minVariantPrice(p)
-        priceEl.innerHTML = mp === 0 ? '<span style="color:#ff9500;font-size:18px">Уточняйте у менеджера</span>' : 'от ' + fmt(mp) + ' ₽'
+        const pl = priceLabel(p)
+        priceEl.innerHTML = pl.ask ? '<span style="color:#ff9500;font-size:18px">Уточняйте у менеджера</span>' : esc(pl.text)
       } else {
         priceEl.innerHTML = Number(p.price) === 0 ? '<span style="color:#ff9500;font-size:18px">Уточняйте у менеджера</span>' : fmt(p.price) + ' ₽'
       }
@@ -3354,38 +3380,64 @@
       })
     }
 
+    /**
+     * Опубликованные строки прайса — как есть: своя цена, свой остаток, своё
+     * написание атрибутов. Ни одна строка не прячется и не подменяется «победителем
+     * по числу совпадений»: строк несколько — покупатель выбирает нужную.
+     */
+    function renderModalVariantList() {
+      const box = document.getElementById('modalVariantList')
+      if (!box) return
+      const p = modalProduct
+      if (!p || !p.variants || !p.variants.length) { box.style.display = 'none'; box.innerHTML = ''; return }
+      const rows = p.variants.filter(v => variantMatchesSelected(v, modalSelectedAttrs))
+      if (!rows.length) { box.style.display = 'none'; box.innerHTML = ''; return }
+      box.style.display = ''
+      const title = rows.length === 1 ? 'СТРОКА ПРАЙСА' : 'СТРОКИ ПРАЙСА (' + rows.length + ')'
+      box.innerHTML = '<div class="mv-title">' + esc(title) + '</div>' + rows.map(v => {
+        const active = !!(modalActiveVariant && modalActiveVariant.id === v.id)
+        const price = Number(v.price)
+        const stock = v.quantity > 0 ? 'в наличии ' + v.quantity : (v.isPreorder ? 'под заказ' : 'нет в наличии')
+        const attrs = Object.entries(v.attributes || {})
+          .filter(([k, val]) => k !== 'fullName' && k !== 'Регион' && typeof val === 'string' && val)
+          .map(([k, val]) => k + ': ' + val).join(' · ')
+        const name = attrs || (v.attributes && v.attributes.fullName) || ''
+        return '<button class="mv-row' + (active ? ' active' : '') + '" data-id="' + v.id + '">' +
+          '<span class="mv-name">' + esc(name) + '</span>' +
+          '<span class="mv-price">' + (price ? fmt(price) + ' ₽' : 'уточняйте') + '</span>' +
+          '<span class="mv-stock' + (v.quantity > 0 ? '' : ' off') + '">' + esc(stock) + '</span>' +
+          '</button>'
+      }).join('')
+      box.querySelectorAll('.mv-row').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const id = Number(btn.dataset.id)
+          const v = p.variants.find(x => x.id === id)
+          if (!v) return
+          modalPickedVariantId = v.id
+          refreshModalAfterAttrChange()
+        })
+      })
+    }
+
     function renderModalAttrs() {
       const section = document.getElementById('modalAttrsSection')
       const p = modalProduct
-      if (!p || !p.attributes || !Object.keys(p.attributes).length) {
-        section.style.display = 'none'
-        return
-      }
-      section.style.display = ''
-      const keys = Object.keys(p.attributes).filter(k => k !== 'Регион')
-      if (!keys.length) { section.style.display = 'none'; return }
-      // Опции без остатка не показываем вовсе (решение владельца): значение
-      // попадает в пикер, только если есть хотя бы один вариант в наличии с ним.
-      // /api/products отдаёт только in-stock варианты — по ним и фильтруем.
-      // У товара без вариантов фильтровать не по чему — агрегат как есть.
+      if (!p) { section.style.display = 'none'; return }
       const hasVariants = Array.isArray(p.variants) && p.variants.length > 0
-      const inStockVals = key => {
-        const seen = new Set()
-        for (const v of p.variants) {
-          if (!isBuyable(v)) continue
-          const val = (v.attributes || {})[key]
-          if (val) seen.add(val)
-        }
-        return seen
-      }
+      // Ключи и значения — ИЗ ОПУБЛИКОВАННЫХ СТРОК, а не из агрегата товара:
+      // агрегат перечисляет значения, которых нет ни в одной строке, и прячет
+      // те, что есть. Наличие значения НЕ прячет: опубликованная позиция
+      // показывается вся, а остаток видно в списке строк ниже.
+      const keys = hasVariants
+        ? attributeKeysFromVariants(p.variants)
+        : Object.keys(p.attributes || {}).filter(k => k !== 'Регион')
+      if (!keys.length) { section.style.display = 'none'; return }
+      section.style.display = ''
       section.innerHTML = keys.map(key => {
-        let vals = p.attributes[key]
+        const vals = hasVariants
+          ? attributeValuesFromVariants(p.variants, key)
+          : ((p.attributes && p.attributes[key]) || [])
         if (!Array.isArray(vals) || !vals.length) return ''
-        if (hasVariants) {
-          const have = inStockVals(key)
-          vals = vals.filter(v => have.has(v))
-          if (!vals.length) return ''
-        }
 
         // Single value — info chip (not clickable), но только когда ключ есть у
         // всех in-stock вариантов. Иначе значение остаётся выбираемой кнопкой:
@@ -3394,12 +3446,12 @@
         if (vals.length === 1 && allInStockHaveKey(p.variants, key)) {
           return `<div class="modal-attr-group">
   <div class="modal-attr-label">${esc(key)}</div>
-  <div class="modal-attr-row"><span class="modal-attr-btn info">${esc(displayAttrVal(key, vals[0]))}</span></div>
+  <div class="modal-attr-row"><span class="modal-attr-btn info">${esc(vals[0])}</span></div>
 </div>`
         }
 
         const selectedVal = modalSelectedAttrs[key]
-        const label = selectedVal ? key + ' : ' + displayAttrVal(key, selectedVal) : key
+        const label = selectedVal ? key + ' : ' + selectedVal : key
         const btns = vals.map(v => {
           // Доступность значения считаем БЕЗ учёта текущего выбора ЭТОГО атрибута:
           // {...selected, [key]: v} подменяет свой ключ, поэтому переключение внутри
@@ -3408,12 +3460,14 @@
           const testAttrs = Object.assign({}, modalSelectedAttrs, { [key]: v })
           // Совместимость по wildcard-правилу: вариант с пустым ключом подходит
           // к любому выбору этого ключа — иначе он был бы вечно-серым
+          // Наличие — состояние, а не фильтр: значение доступно, если есть
+          // совместимая опубликованная строка, даже когда остатка сейчас нет.
           const available = (p.variants && p.variants.length)
-            ? p.variants.some(variant => isBuyable(variant) && variantMatchesSelected(variant, testAttrs))
+            ? p.variants.some(variant => variantMatchesSelected(variant, testAttrs))
             : true
           const isActive = selectedVal === v
           return `<button class="modal-attr-btn${isActive ? ' active' : ''}${!available ? ' unavailable' : ''}"
-            data-key="${esc(key)}" data-val="${esc(v)}">${esc(displayAttrVal(key, v))}</button>`
+            data-key="${esc(key)}" data-val="${esc(v)}">${esc(v)}</button>`
         }).join('')
         return `<div class="modal-attr-group">
   <div class="modal-attr-label">${esc(label)}</div>
@@ -3433,17 +3487,23 @@
     }
 
     function selectModalAttr(key, val) {
+      modalPickedVariantId = null
       modalSelectedAttrs[key] = val
       refreshModalAfterAttrChange()
     }
 
     function unselectModalAttr(key) {
+      modalPickedVariantId = null
       delete modalSelectedAttrs[key]
       refreshModalAfterAttrChange()
     }
 
     function refreshModalAfterAttrChange() {
-      modalActiveVariant = findVariant(modalProduct, modalSelectedAttrs)
+      modalActiveVariant = modalPickedVariantId
+        ? ((modalProduct && modalProduct.variants)
+            ? (modalProduct.variants.find(v => v.id === modalPickedVariantId) || null)
+            : null)
+        : findVariant(modalProduct, modalSelectedAttrs)
 
       updateModalPhotos(modalActiveVariant, modalProduct)
 
@@ -3456,11 +3516,12 @@
           priceEl.textContent = (flag ? flag + ' ' : '') + fmt(modalActiveVariant.price) + ' ₽'
         }
       } else {
-        const mp = minVariantPrice(modalProduct)
-        priceEl.innerHTML = mp === 0 ? '<span style="color:#ff9500;font-size:18px">Уточняйте у менеджера</span>' : 'от ' + fmt(mp) + ' ₽'
+        const pl = priceLabel(modalProduct)
+        priceEl.innerHTML = pl.ask ? '<span style="color:#ff9500;font-size:18px">Уточняйте у менеджера</span>' : esc(pl.text)
       }
 
       renderModalAttrs()
+      renderModalVariantList()
       updateModalBtn()
     }
 
@@ -3510,9 +3571,11 @@
         outOfStock = !canAdd
       } else {
         // Покупать можно, когда выбор однозначен (см. resolveSelection) —
-        // «выбран каждый ключ» больше не требуем: у части вариантов ключей нет
-        canAdd     = resolved && modalActiveVariant !== null
-        outOfStock = picked && matching.length === 0
+        // «выбран каждый ключ» больше не требуем: у части вариантов ключей нет.
+        // Выбрана конкретная строка прайса — покупается именно она.
+        const pickedRow = modalPickedVariantId ? modalActiveVariant : null
+        canAdd     = pickedRow ? isBuyable(pickedRow) : (resolved && modalActiveVariant !== null)
+        outOfStock = pickedRow ? !isBuyable(pickedRow) : (picked && matching.length === 0)
       }
       btn.classList.toggle('disabled', !canAdd)
       // «Оформить предзаказ» — только когда выбран именно предзаказный вариант:
@@ -3748,7 +3811,7 @@
       // fullName — сырое имя строки листа («iPhone 17 256GB Black (Индия)»), дублирует
       // цвет/память/страну рядом стоящих атрибутов — в подписи позиции не показываем.
       const attrVals = variant && variant.attributes
-        ? Object.entries(variant.attributes).filter(([k]) => k !== 'fullName').map(([k, v]) => displayAttrVal(k, v))
+        ? Object.entries(variant.attributes).filter(([k]) => k !== 'fullName').map(([k, v]) => v)
         : []
       const name = attrVals.length ? p.name + ' (' + attrVals.join(' · ') + ')' : p.name
 
