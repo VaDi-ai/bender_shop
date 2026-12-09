@@ -1,0 +1,234 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { Telegraf } from 'telegraf'
+import type { Update } from 'telegraf/types'
+
+const BOT = { id: 100, is_bot: true as const, first_name: 'Test', username: 'test_bot', can_join_groups: true, can_read_all_group_answers: false } as never
+const USER = { id: 200, is_bot: false, first_name: 'Buyer' }
+const ADMIN = { id: 300, is_bot: false, first_name: 'Owner' }
+
+let dir: string
+let menuFile: string
+let viewsFile: string
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'price-fidelity-'))
+  menuFile = path.join(dir, 'menu.json')
+  viewsFile = path.join(dir, 'views.json')
+  vi.stubEnv('PRICE_MENU_FILE', menuFile)
+  vi.stubEnv('PRICE_MENU_VIEWS_FILE', viewsFile)
+  vi.resetModules()
+})
+afterEach(() => {
+  vi.unstubAllEnvs()
+  vi.resetModules()
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+/** Модули перечитываются на каждый тест: синглтоны магазина кэшируют путь к файлу. */
+async function load() {
+  const store = await import('../bot/price-menu-store')
+  const views = await import('../bot/price-menu-views')
+  const menu = await import('../bot/price-menu')
+  return { store, views, menu }
+}
+
+function writeMenu(nodes: Record<string, unknown>, welcomeText?: string) {
+  const data: Record<string, unknown> = { version: 1, revision: 0, nodes }
+  if (welcomeText !== undefined) data.welcomeText = welcomeText
+  fs.writeFileSync(menuFile, JSON.stringify(data, null, 2))
+}
+
+function writeViews(messages: Record<string, unknown>) {
+  fs.writeFileSync(viewsFile, JSON.stringify({ version: 1, revision: 1, messages }, null, 2))
+}
+
+const BASE_NODES = {
+  root: { title: 'Прайс', parent: 'home', children: ['apple'] },
+  apple: { title: 'Apple', parent: 'root' },
+}
+
+describe('текст раздела не теряется', () => {
+  it('не принимает больше 3500 символов за одно сообщение и говорит об этом прямо', async () => {
+    const { store } = await load()
+    const price = new store.PriceMenuStore(menuFile, { root: { title: 'Прайс', parent: 'home' } })
+    const tooLong = 'iPhone 18 Pro — 188 000 ₽\n'.repeat(160)
+    expect(tooLong.length).toBeGreaterThan(3500)
+    expect(() => price.change({ action: 'text', id: 'root', value: tooLong }, 0)).toThrow(/3500/)
+    expect(price.snapshot().nodes.root!.text).toBeUndefined()
+  })
+  it('собирает длинный текст частями и не теряет ни строки', async () => {
+    const { store } = await load()
+    const price = new store.PriceMenuStore(menuFile, { root: { title: 'Прайс', parent: 'home' } })
+    const parts = ['iPhone 18 Pro — 188 000 ₽', 'iPhone 17 Pro — 164 000 ₽', 'MacBook Air — 120 000 ₽']
+    price.change({ action: 'text', id: 'root', value: parts[0]! }, 0)
+    price.change({ action: 'append', id: 'root', value: parts[1]! }, 1)
+    price.change({ action: 'append', id: 'root', value: parts[2]! }, 2)
+    expect(price.snapshot().nodes.root!.text).toBe(parts.join('\n'))
+  })
+  it('не теряет текст, превышающий прежний предел в 3500 символов, если он дописан частями', async () => {
+    const { store } = await load()
+    const price = new store.PriceMenuStore(menuFile, { root: { title: 'Прайс', parent: 'home' } })
+    const chunk = 'iPhone 18 Pro — 188 000 ₽\n'.repeat(100)
+    price.change({ action: 'text', id: 'root', value: chunk }, 0)
+    price.change({ action: 'append', id: 'root', value: chunk }, 1)
+    const text = price.snapshot().nodes.root!.text!
+    expect(text.length).toBeGreaterThan(3500)
+    expect(text.split('\n').filter(Boolean)).toHaveLength(200)
+  })
+  it('дописывает текст частями, не затирая предыдущие строки', async () => {
+    const { store } = await load()
+    const price = new store.PriceMenuStore(menuFile, { root: { title: 'Прайс', parent: 'home' } })
+    price.change({ action: 'text', id: 'root', value: 'Первая строка' }, 0)
+    price.change({ action: 'append', id: 'root', value: 'Вторая строка' }, 1)
+    expect(price.snapshot().nodes.root!.text).toBe('Первая строка\nВторая строка')
+  })
+  it('очищает текст прочерком, не ломая остальные разделы', async () => {
+    const { store } = await load()
+    const price = new store.PriceMenuStore(menuFile, { root: { title: 'Прайс', parent: 'home', children: ['apple'] }, apple: { title: 'Apple', parent: 'root' } })
+    price.change({ action: 'text', id: 'apple', value: 'Цена' }, 0)
+    price.change({ action: 'text', id: 'apple', value: '-' }, 1)
+    const snapshot = price.snapshot()
+    expect(snapshot.nodes.apple!.text).toBeUndefined()
+    expect(snapshot.nodes.apple!.title).toBe('Apple')
+  })
+  it('объясняет, что именно не так, а не отклоняет правку целиком', async () => {
+    const { store } = await load()
+    const price = new store.PriceMenuStore(menuFile, { root: { title: 'Прайс', parent: 'home' } })
+    expect(() => price.change({ action: 'title', id: 'root', value: 'x'.repeat(65) }, 0))
+      .toThrow(/64 символ/)
+    expect(price.snapshot().nodes.root!.title).toBe('Прайс')
+  })
+  it('показывает длинный текст покупателю целиком, а не обрезанным', async () => {
+    const { store, menu } = await load()
+    const line = 'Строка прайса — 12 000 ₽'
+    const price = new store.PriceMenuStore(menuFile, { root: { title: 'Прайс', parent: 'home' } })
+    let revision = 0
+    for (let i = 0; i < 300; i++) {
+      price.change({ action: i === 0 ? 'text' : 'append', id: 'root', value: line }, revision)
+      revision++
+    }
+    const text = Array.from({ length: 300 }, () => line).join('\n')
+    const render = menu.buildPriceMenuRender('root', 'client')!
+    expect(render.first.text.length).toBeLessThanOrEqual(4096)
+    const joined = [render.first.text, ...render.rest].join('')
+    expect(joined).toContain(text.slice(0, 200))
+    expect(joined.replace(/\s+/g, '').length).toBeGreaterThanOrEqual(text.replace(/\s+/g, '').length)
+  })
+  it('делит текст по строкам и не теряет символы', async () => {
+    const { menu } = await load()
+    const text = 'а'.repeat(50) + '\n' + 'б'.repeat(50)
+    const parts = menu.splitPriceText(text, 60)
+    expect(parts.join('')).toBe(text)
+    expect(parts.every(p => p.length <= 60)).toBe(true)
+  })
+})
+
+describe('вывод одинаков на всех устройствах', () => {
+  it('обновляет ранее отправленные сообщения покупателей после правки раздела', async () => {
+    const { menu } = await load()
+    writeMenu(BASE_NODES)
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [] } })
+    const api = vi.fn().mockResolvedValue({ message_id: 77 })
+    const telegram = { editMessageText: api, sendMessage: api, deleteMessage: api } as never
+    const updated = await menu.refreshPriceMessages(telegram, ['apple'])
+    expect(updated).toBe(1)
+    expect(api.mock.calls[0]![0]).toBe(555)
+    expect(api.mock.calls[0]![1]).toBe(42)
+    expect(api.mock.calls[0]![3]).toContain('Apple')
+  })
+  it('не трогает сообщения, где показан другой раздел', async () => {
+    const { menu } = await load()
+    writeMenu(BASE_NODES)
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [] } })
+    const api = vi.fn().mockResolvedValue({ message_id: 77 })
+    const telegram = { editMessageText: api, sendMessage: api, deleteMessage: api } as never
+    expect(await menu.refreshPriceMessages(telegram, ['samsung'])).toBe(0)
+    expect(api).not.toHaveBeenCalled()
+  })
+  it('обновляет приветствие покупателей после его правки', async () => {
+    const { menu } = await load()
+    writeMenu(BASE_NODES, 'Добро пожаловать в Bender Shop! Актуальные цены по кнопке ПРАЙС.')
+    writeViews({ '777:11': { messageId: 11, nodeId: menu.WELCOME_NODE, home: 'client', extraIds: [] } })
+    const api = vi.fn().mockResolvedValue({ message_id: 78 })
+    const telegram = { editMessageText: api, sendMessage: api, deleteMessage: api } as never
+    expect(await menu.refreshPriceMessages(telegram, [menu.WELCOME_NODE])).toBe(1)
+    expect(api.mock.calls[0]![3]).toContain('Добро пожаловать')
+  })
+  it('подхватывает правку раздела, сделанную вне процесса бота', async () => {
+    const { menu } = await load()
+    writeMenu(BASE_NODES)
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [] } })
+    const api = vi.fn().mockResolvedValue({ message_id: 77 })
+    const telegram = { editMessageText: api, sendMessage: api, deleteMessage: api } as never
+    await menu.refreshPriceMessages(telegram, ['apple'])
+    const outside = JSON.parse(fs.readFileSync(menuFile, 'utf8'))
+    outside.nodes.apple.text = 'Новый прайс'
+    fs.writeFileSync(menuFile, JSON.stringify(outside, null, 2))
+    expect(await menu.refreshPriceMessages(telegram, ['apple'])).toBe(1)
+    expect(api.mock.calls[api.mock.calls.length - 1]![3]).toContain('Новый прайс')
+  })
+})
+
+describe('реестр отправленных сообщений', () => {
+  it('запоминает и переживает перезапуск процесса', async () => {
+    const { views } = await load()
+    const registry = new views.PriceMenuViews(viewsFile)
+    registry.record(1, 2, { messageId: 2, nodeId: 'apple', home: 'client', extraIds: [3] })
+    const restored = new views.PriceMenuViews(viewsFile)
+    expect(restored.get(1, 2)).toEqual({ messageId: 2, nodeId: 'apple', home: 'client', extraIds: [3] })
+    expect(restored.list()).toHaveLength(1)
+  })
+  it('переживает удаление сообщения покупателем', async () => {
+    const { views } = await load()
+    const registry = new views.PriceMenuViews(viewsFile)
+    registry.record(1, 2, { messageId: 2, nodeId: 'apple', home: 'client', extraIds: [] })
+    registry.forget(1, 2)
+    expect(new views.PriceMenuViews(viewsFile).list()).toHaveLength(0)
+  })
+})
+
+describe('навигация покупателя и реестр', () => {
+  it('записывает показанный раздел в реестр', async () => {
+    const { menu, views } = await load()
+    writeMenu(BASE_NODES)
+    const bot = new Telegraf('100:LOCAL_TEST_ONLY')
+    bot.botInfo = BOT
+    const api = vi.fn().mockResolvedValue({ message_id: 99 })
+    bot.use(async (ctx, next) => { ctx.telegram.callApi = api as never; return next() })
+    menu.registerPriceMenuHandlers(bot)
+    const update = {
+      update_id: 1,
+      callback_query: {
+        id: 'click', from: USER, chat_instance: 'private', data: 'price:client:root',
+        message: { message_id: 42, date: 1, from: BOT, chat: { id: USER.id, type: 'private' }, text: 'Меню' },
+      },
+    } as Update
+    await bot.handleUpdate(update)
+    const registry = new views.PriceMenuViews(viewsFile)
+    expect(registry.get(USER.id, 42)?.nodeId).toBe('root')
+  })
+  it('не правит сообщения, отправленные не ботом', async () => {
+    const { menu } = await load()
+    writeMenu(BASE_NODES)
+    const bot = new Telegraf('100:LOCAL_TEST_ONLY')
+    bot.botInfo = BOT
+    const api = vi.fn().mockResolvedValue({ message_id: 99 })
+    bot.use(async (ctx, next) => { ctx.telegram.callApi = api as never; return next() })
+    menu.registerPriceMenuHandlers(bot)
+    const update = {
+      update_id: 2,
+      callback_query: {
+        id: 'click2', from: USER, chat_instance: 'private', data: 'price:client:apple',
+        message: { message_id: 43, date: 1, from: { id: 999, is_bot: false, first_name: 'Other' }, chat: { id: USER.id, type: 'private' }, text: 'Меню' },
+      },
+    } as Update
+    await bot.handleUpdate(update)
+    const editCalls = api.mock.calls.filter(call => call[0] === 'editMessageText')
+    expect(editCalls).toHaveLength(0)
+  })
+})
+
+export { ADMIN }

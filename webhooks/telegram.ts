@@ -39,7 +39,7 @@ import { encryptClientField, decryptClientField, encryptDate, decryptDate } from
 import log, { safeLog } from '../lib/logger'
 import { Sentry } from '../lib/sentry'
 import { isBotAdmin } from '../lib/bot-admin-access'
-import { buildClientWelcome, buildPriceMenuPage, registerPriceMenuHandlers, type PriceMenuPage } from '../bot/price-menu'
+import { buildClientWelcome, buildPriceMenuPage, registerPriceMenuHandlers, sendClientWelcome, sendPriceMenu, type PriceMenuPage } from '../bot/price-menu'
 import { registerPriceMenuAdmin } from '../bot/price-menu-admin'
 
 const CRM_GROUP_ID = Number(process.env.CRM_GROUP_ID)
@@ -814,8 +814,7 @@ export function setupClientHandlers(bot: Telegraf, getQuickHome?: () => PriceMen
     if (ctx.command === 'shop') {
       await ctx.reply('Теперь цены доступны в прайсе ниже.', Markup.removeKeyboard())
     }
-    const page = buildPriceMenuPage('root', 'client')!
-    await ctx.reply(page.text, { reply_markup: page.reply_markup })
+    await sendPriceMenu(ctx.telegram, ctx.chat.id, 'root', 'client')
   })
 
   // ── Заказ из Mini App (web_app_data) ─────────────────────────────────────────
@@ -1221,8 +1220,7 @@ async function handleClientMessage(
         // Telegram принимает только одну разметку на сообщение: старую
         // reply-клавиатуру снимаем отдельно, чтобы весь текст остался с кнопкой.
         if (isStart) await telegram.sendMessage(from.id, 'Главное меню', Markup.removeKeyboard())
-        const welcome = buildClientWelcome()
-        await telegram.sendMessage(from.id, welcome.text, { reply_markup: welcome.reply_markup })
+        await sendClientWelcome(telegram, from.id)
       } catch { /* ignore: user may have blocked bot */ }
     }
 

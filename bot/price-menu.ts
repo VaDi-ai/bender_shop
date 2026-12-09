@@ -1,10 +1,15 @@
-import type { Telegraf } from 'telegraf'
+import type { Telegraf, Telegram } from 'telegraf'
 import type { InlineKeyboardButton, InlineKeyboardMarkup } from 'telegraf/types'
 
 export type PriceHomeVariant = 'client' | 'quick'
 export type PriceMenuPage = { text: string; reply_markup: InlineKeyboardMarkup }
+/** Первый ответ + продолжения длинного текста раздела отдельными сообщениями. */
+export type PriceMenuRender = { first: PriceMenuPage; rest: string[] }
 import path from 'node:path'
-import { PriceMenuStore, type PriceNode } from './price-menu-store'
+import { PriceMenuStore, type PriceNode, TELEGRAM_TEXT_LIMIT } from './price-menu-store'
+import { PriceMenuViews } from './price-menu-views'
+
+export const WELCOME_NODE = 'welcome'
 
 export const PRICE_MENU_NODES: Record<string, PriceNode> = {
   root: { title: 'Каталог Bender Shop', parent: 'home', children: [
@@ -91,10 +96,46 @@ export function getPriceMenuStore(): PriceMenuStore {
   return store
 }
 
+let views: PriceMenuViews | undefined
+/** Реестр сообщений прайса, уже отправленных покупателям. */
+export function getPriceMenuViews(): PriceMenuViews {
+  if (!views) {
+    const menuFile = process.env.PRICE_MENU_FILE || (process.env.PHOTOS_DIR
+      ? path.join(process.env.PHOTOS_DIR, '.bender-price-menu', 'menu.json') : undefined)
+    const file = process.env.PRICE_MENU_VIEWS_FILE
+      ?? (menuFile ? path.join(path.dirname(menuFile), 'views.json') : undefined)
+    views = new PriceMenuViews(file)
+  }
+  return views
+}
+
 const MANAGER_URL = 'https://t.me/BenderManager'
 const ORDER_LABEL = 'Оформить заказ у менеджера'
 
-export function buildPriceMenuPage(nodeId: string, home: PriceHomeVariant): PriceMenuPage | undefined {
+/** Делит текст на части не длиннее limit, не разрывая строки по возможности. */
+export function splitPriceText(text: string, limit: number): string[] {
+  if (limit <= 0) return [text]
+  const chunks: string[] = []
+  let current = ''
+  const lines = text.split('\n')
+  for (let i = 0; i < lines.length; i++) {
+    // Перенос строки остаётся в тексте: части складываются обратно без потерь.
+    const piece = i === lines.length - 1 ? lines[i]! : `${lines[i]!}\n`
+    if (piece.length > limit) {
+      if (current) { chunks.push(current); current = '' }
+      let rest = piece
+      while (rest.length > limit) { chunks.push(rest.slice(0, limit)); rest = rest.slice(limit) }
+      current = rest
+      continue
+    }
+    if (current.length + piece.length > limit) { chunks.push(current); current = '' }
+    current += piece
+  }
+  if (current) chunks.push(current)
+  return chunks.length ? chunks : ['']
+}
+
+export function buildPriceMenuRender(nodeId: string, home: PriceHomeVariant): PriceMenuRender | undefined {
   const nodes = getPriceMenuStore().snapshot().nodes
   if (!Object.prototype.hasOwnProperty.call(nodes, nodeId)) return undefined
   const node = nodes[nodeId]!
@@ -109,7 +150,120 @@ export function buildPriceMenuPage(nodeId: string, home: PriceHomeVariant): Pric
   const text = nodeId === 'order' && node.text === 'Для заказа откройте магазин в главном меню или напишите менеджеру.'
     ? 'Для оформления заказа напишите @BenderManager.' : node.text
   const body = text ?? (node.children?.length ? 'Выберите раздел:' : 'Прайс скоро появится.')
-  return { text: `${node.title}\n\n${body}`, reply_markup: { inline_keyboard: rows } }
+  const header = `${node.title}\n\n`
+  const parts = splitPriceText(body, Math.max(1, TELEGRAM_TEXT_LIMIT - header.length))
+  return {
+    first: { text: header + parts[0]!, reply_markup: { inline_keyboard: rows } },
+    rest: parts.slice(1),
+  }
+}
+
+/** Один ответ раздела — как раньше; длинный текст требует buildPriceMenuRender. */
+export function buildPriceMenuPage(nodeId: string, home: PriceHomeVariant): PriceMenuPage | undefined {
+  return buildPriceMenuRender(nodeId, home)?.first
+}
+
+export function buildClientWelcomeRender(): PriceMenuRender {
+  const text = getClientWelcomeText()
+  const parts = splitPriceText(text, TELEGRAM_TEXT_LIMIT)
+  return {
+    first: { text: parts[0]!, reply_markup: { inline_keyboard: [[{ text: 'ПРАЙС', callback_data: 'price:client:root' }]] } },
+    rest: parts.slice(1),
+  }
+}
+
+function messageIdOf(result: unknown): number | undefined {
+  const id = (result as { message_id?: number } | undefined)?.message_id
+  return typeof id === 'number' ? id : undefined
+}
+
+/** Запоминает, что покупателю показано в этом сообщении: раздел, кнопки, продолжения. */
+export function recordPriceMessage(
+  chatId: number,
+  messageId: number,
+  nodeId: string,
+  home: PriceHomeVariant,
+  extraIds: number[] = [],
+): void {
+  try { getPriceMenuViews().record(chatId, messageId, { messageId, nodeId, home, extraIds }) }
+  catch { /* реестр не критичен для показа текста */ }
+}
+
+/**
+ * Обновляет ранее отправленные сообщения прайса, в которых показывался раздел.
+ * Без этого правка раздела оставалась бы только у того, кто открыл его заново.
+ */
+export async function refreshPriceMessages(telegram: Telegram, nodeIds: string[]): Promise<number> {
+  const registry = getPriceMenuViews()
+  let updated = 0
+  for (const { chatId, messageId, view } of registry.list()) {
+    if (!nodeIds.includes(view.nodeId)) continue
+    const render = view.nodeId === WELCOME_NODE
+      ? buildClientWelcomeRender()
+      : buildPriceMenuRender(view.nodeId, view.home)
+    if (!render) continue
+    try {
+      await telegram.editMessageText(chatId, messageId, undefined, render.first.text, {
+        reply_markup: render.first.reply_markup,
+      })
+      const extraIds: number[] = []
+      for (let i = 0; i < Math.max(render.rest.length, view.extraIds.length); i++) {
+        const chunk = render.rest[i]
+        const existing = view.extraIds[i]
+        if (chunk !== undefined) {
+          if (existing !== undefined) {
+            await telegram.editMessageText(chatId, existing, undefined, chunk).catch(() => undefined)
+            extraIds.push(existing)
+          } else {
+            const sent = await telegram.sendMessage(chatId, chunk)
+            const id = messageIdOf(sent)
+            if (id !== undefined) extraIds.push(id)
+          }
+        } else if (existing !== undefined) {
+          await telegram.deleteMessage(chatId, existing).catch(() => undefined)
+        }
+      }
+      registry.record(chatId, messageId, { messageId, nodeId: view.nodeId, home: view.home, extraIds })
+      updated++
+    } catch {
+      // Сообщение могло быть удалено покупателем — пропускаем.
+    }
+  }
+  return updated
+}
+
+
+/** Отправляет раздел покупателю: первый ответ с кнопками + продолжения длинного текста. */
+export async function sendPriceMenu(telegram: Telegram, chatId: number, nodeId: string, home: PriceHomeVariant): Promise<void> {
+  const render = buildPriceMenuRender(nodeId, home)
+  if (!render) return
+  const sent = await telegram.sendMessage(chatId, render.first.text, { reply_markup: render.first.reply_markup })
+  const messageId = messageIdOf(sent)
+  const extraIds: number[] = []
+  for (const chunk of render.rest) {
+    try {
+      const extra = await telegram.sendMessage(chatId, chunk)
+      const id = messageIdOf(extra)
+      if (id !== undefined) extraIds.push(id)
+    } catch { /* покупатель мог заблокировать бота */ }
+  }
+  if (messageId !== undefined) recordPriceMessage(chatId, messageId, nodeId, home, extraIds)
+}
+
+/** Приветствие покупателя с кнопкой ПРАЙС. */
+export async function sendClientWelcome(telegram: Telegram, chatId: number): Promise<void> {
+  const render = buildClientWelcomeRender()
+  const sent = await telegram.sendMessage(chatId, render.first.text, { reply_markup: render.first.reply_markup })
+  const messageId = messageIdOf(sent)
+  const extraIds: number[] = []
+  for (const chunk of render.rest) {
+    try {
+      const extra = await telegram.sendMessage(chatId, chunk)
+      const id = messageIdOf(extra)
+      if (id !== undefined) extraIds.push(id)
+    } catch { /* ignore */ }
+  }
+  if (messageId !== undefined) recordPriceMessage(chatId, messageId, WELCOME_NODE, 'client', extraIds)
 }
 
 export function registerPriceMenuHandlers(bot: Telegraf, getQuickHome?: (userId: number) => PriceMenuPage | Promise<PriceMenuPage>): void {
@@ -127,19 +281,41 @@ export function registerPriceMenuHandlers(bot: Telegraf, getQuickHome?: (userId:
     }
     const home = match[1] as PriceHomeVariant
     const nodeId = match[2]!
-    const page = nodeId === 'home'
-      ? home === 'client' ? buildClientWelcome() : await getQuickHome?.(ctx.from.id)
-      : buildPriceMenuPage(nodeId, home) ?? buildPriceMenuPage('root', home)
+    let render: PriceMenuRender | undefined
+    if (nodeId === 'home') {
+      if (home === 'client') render = buildClientWelcomeRender()
+      else {
+        const quick = await getQuickHome?.(ctx.from.id)
+        if (quick) render = { first: quick, rest: splitPriceText(quick.text, TELEGRAM_TEXT_LIMIT).slice(1) }
+      }
+    } else {
+      render = buildPriceMenuRender(nodeId, home) ?? buildPriceMenuRender('root', home)
+    }
     await ctx.answerCbQuery()
-    if (!page) return
+    if (!render) return
+    const registry = getPriceMenuViews()
+    const previous = registry.get(msg.chat.id, msg.message_id)
     try {
-      await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, undefined, page.text, {
-        reply_markup: page.reply_markup,
+      await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, undefined, render.first.text, {
+        reply_markup: render.first.reply_markup,
       })
     } catch (error) {
       const response = (error as { response?: { error_code?: number; description?: string } })?.response
       if (response?.error_code === 400 && response.description?.startsWith('Bad Request: message is not modified')) return
       throw error
     }
+    // Продолжения длинного текста: прежние удаляем, новые отправляем.
+    for (const old of previous?.extraIds ?? []) {
+      await ctx.telegram.deleteMessage(msg.chat.id, old).catch(() => undefined)
+    }
+    const extraIds: number[] = []
+    for (const chunk of render.rest) {
+      try {
+        const sent = await ctx.telegram.sendMessage(msg.chat.id, chunk)
+        const id = messageIdOf(sent)
+        if (id !== undefined) extraIds.push(id)
+      } catch { /* покупатель мог заблокировать бота */ }
+    }
+    recordPriceMessage(msg.chat.id, msg.message_id, nodeId === 'home' ? WELCOME_NODE : nodeId, home, extraIds)
   })
 }

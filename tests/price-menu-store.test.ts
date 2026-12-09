@@ -37,9 +37,9 @@ describe('persistent manual menu', () => {
     const store = new PriceMenuStore(file, defaults)
     store.change({ action: 'welcome', id: 'root', value: 'a'.repeat(3500) }, 0)
     const previous = store.snapshot()
-    for (const value of ['', ' \n ', 'x'.repeat(3501)]) {
-      expect(() => store.change({ action: 'welcome', id: 'root', value }, 1)).toThrow('3500')
-    }
+    expect(() => store.change({ action: 'welcome', id: 'root', value: '' }, 1)).toThrow('непустым')
+    expect(() => store.change({ action: 'welcome', id: 'root', value: ' \n ' }, 1)).toThrow('непустым')
+    expect(() => store.change({ action: 'welcome', id: 'root', value: 'x'.repeat(3501) }, 1)).toThrow('3500')
     expect(store.snapshot()).toEqual(previous)
     expect(new PriceMenuStore(file, defaults).snapshot()).toEqual(previous)
   })

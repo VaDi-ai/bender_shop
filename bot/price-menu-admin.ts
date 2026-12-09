@@ -1,14 +1,34 @@
 import type { Context, Telegraf } from 'telegraf'
 import type { InlineKeyboardButton } from 'telegraf/types'
-import { getClientWelcomeText, getPriceMenuStore, type PriceMenuPage } from './price-menu'
+import {
+  getClientWelcomeText, getPriceMenuStore, refreshPriceMessages,
+  WELCOME_NODE, type PriceMenuPage,
+} from './price-menu'
 import type { PriceMenuStore } from './price-menu-store'
+import { MAX_INPUT_TEXT } from './price-menu-store'
 
-type Input = { action: 'add' | 'title' | 'text' | 'welcome'; id: string; revision: number; prompt: number; expires: number }
+type Input = {
+  action: 'add' | 'title' | 'text' | 'append' | 'welcome'
+  id: string
+  revision: number
+  prompt: number
+  expires: number
+}
+type Draft = { action: Input['action']; id: string; value: string }
+
+/** Сколько символов текста показываем в превью — сообщение Telegram не длиннее 4096. */
+const PREVIEW_LIMIT = 1200
 
 // Same explicit administrators as the existing legacy bot management panel.
 function canEdit(ctx: Context): boolean {
   return ctx.chat?.type === 'private' && !!ctx.from
     && (process.env.ADMIN_IDS ?? '').split(',').map(id => id.trim()).includes(String(ctx.from.id))
+}
+
+function preview(text: string | undefined): string {
+  if (text === undefined) return 'Текст пока не заполнен.'
+  if (text.length <= PREVIEW_LIMIT) return text
+  return `${text.slice(0, PREVIEW_LIMIT)}… (всего ${text.length} символов)`
 }
 
 function editor(store: PriceMenuStore, requestedId: string): PriceMenuPage {
@@ -22,21 +42,33 @@ function editor(store: PriceMenuStore, requestedId: string): PriceMenuPage {
   rows.push(
     [{ text: '➕ Добавить кнопку', callback_data: `pm:add:${id}` }],
     [{ text: '✏️ Название', callback_data: `pm:title:${id}` }, { text: '📝 Текст прайса', callback_data: `pm:text:${id}` }],
-    [{ text: '👁 Посмотреть прайс', callback_data: `price:quick:${id}` }],
   )
+  if (node.text !== undefined) {
+    rows.push([{ text: '➕ Дописать текст прайса', callback_data: `pm:append:${id}` }])
+  }
+  rows.push([{ text: '👁 Посмотреть прайс', callback_data: `price:quick:${id}` }])
   if (id !== 'root') rows.push([{ text: '🗑 Удалить кнопку', callback_data: `pm:confirm:${id}` }])
   rows.push([{ text: 'Назад', callback_data: id === 'root' ? 'price:quick:home' : `pm:view:${node.parent}` }])
   return {
-    text: `Управление прайсом · ${node.title}\n\n${node.text ?? 'Текст пока не заполнен.'}\n\nВыберите подраздел или действие. Изменения сохраняются после вашего ответа.`,
+    text: `Управление прайсом · ${node.title}\n\n${preview(node.text)}\n\nВыберите подраздел или действие. Изменения сохраняются после вашего ответа.`,
     reply_markup: { inline_keyboard: rows },
   }
 }
 
+/** Показывает ошибку и оставляет текст черновиком: его можно сохранить повторно. */
+async function replyWithDraft(ctx: Context, draft: Draft, error?: string): Promise<void> {
+  await ctx.reply(`${error ? error + '\n\n' : ''}Текст сохранён как черновик — его можно сохранить повторно.`, {
+    reply_markup: { inline_keyboard: [[{ text: '💾 Сохранить черновик', callback_data: `pm:commit:${draft.action}:${draft.id}` }]] },
+  })
+}
+
 export function registerPriceMenuAdmin(bot: Telegraf, resolveStore: () => PriceMenuStore = getPriceMenuStore): void {
   const inputs = new Map<number, Input>()
+  const drafts = new Map<number, Draft>()
   bot.command('price_menu', async ctx => {
     if (!canEdit(ctx)) { await ctx.reply('Управление прайсом доступно администратору.'); return }
     inputs.delete(ctx.from.id)
+    drafts.delete(ctx.from.id)
     const page = editor(resolveStore(), 'root')
     await ctx.reply(page.text, { reply_markup: page.reply_markup })
   })
@@ -48,7 +80,7 @@ export function registerPriceMenuAdmin(bot: Telegraf, resolveStore: () => PriceM
       || msg.from?.id !== ctx.botInfo.id || 'forward_origin' in msg) {
       await ctx.answerCbQuery('Управление доступно администратору в личном чате.'); return
     }
-    const match = /^pm:(view|add|title|text|welcome|confirm|delete|cancel):([a-z0-9_]+)(?::(\d+))?$/.exec(query.data)
+    const match = /^pm:(view|add|title|text|append|welcome|commit|confirm|delete|cancel):([a-z0-9_]+)(?::(\d+))?$/.exec(query.data)
     await ctx.answerCbQuery()
     if (!match) return
     const action = match[1]!, id = match[2]!
@@ -61,13 +93,23 @@ export function registerPriceMenuAdmin(bot: Telegraf, resolveStore: () => PriceM
       await ctx.editMessageText(page.text, { reply_markup: page.reply_markup }); return
     }
     let page: PriceMenuPage
-    if (action === 'welcome' && id !== 'root') return
-    if (action === 'add' || action === 'title' || action === 'text' || action === 'welcome') {
+    if (action === 'commit') {
+      // Черновик: ответ без «Ответить» — сохраняем ровно то, что админ написал.
+      const draft = drafts.get(ctx.from.id)
+      if (!draft) { await ctx.reply('Черновика нет. Ответьте на запрос или напишите текст заново.'); return }
+      const saved = await saveText(ctx, store, draft.action, draft.id, draft.value, data.revision)
+      if (saved.ok) { drafts.delete(ctx.from.id); return }
+      await replyWithDraft(ctx, draft, saved.error)
+      return
+    } else if (action === 'welcome' && id !== 'root') return
+    else if (action === 'add' || action === 'title' || action === 'text' || action === 'append' || action === 'welcome') {
       const prompt = action === 'welcome'
-        ? `Сейчас покупатели видят:\n\n${getClientWelcomeText(store)}\n\nОтветьте на это сообщение новым приветствием (до 3500 символов). Переносы строк и эмодзи сохранятся.`
+        ? `Сейчас покупатели видят:\n\n${preview(getClientWelcomeText(store))}\n\nОтветьте на это сообщение новым приветствием (до ${MAX_INPUT_TEXT} символов). Переносы строк и эмодзи сохранятся.`
         : action === 'add' ? 'Ответьте на это сообщение названием новой кнопки (до 64 символов).'
         : action === 'title' ? 'Ответьте на это сообщение новым названием кнопки (до 64 символов).'
-          : 'Ответьте на это сообщение текстом прайса (до 3500 символов). Переносы строк и эмодзи сохранятся. Чтобы очистить текст, отправьте «-».'
+        : action === 'append'
+          ? 'Ответьте на это сообщение продолжением текста прайса. Оно добавится к уже сохранённому тексту раздела. Переносы строк и эмодзи сохранятся.'
+          : `Ответьте на это сообщение текстом прайса (до ${MAX_INPUT_TEXT} символов; длинный список — частями через «Дописать текст прайса»). Переносы строк и эмодзи сохранятся. Чтобы очистить текст, отправьте «-».`
       const sent = await ctx.reply(`${action === 'welcome' ? 'Приветствие покупателя' : node.title}\n\n${prompt}\nОтмена: /cancel`, {
         reply_markup: { force_reply: true, selective: true },
       })
@@ -80,8 +122,17 @@ export function registerPriceMenuAdmin(bot: Telegraf, resolveStore: () => PriceM
       ] } }
     } else if (action === 'delete') {
       if (match[3] === undefined) return
+      const removed = [...Object.keys(data.nodes)].filter(nodeId => {
+        let cur: string | undefined = nodeId
+        while (cur) {
+          if (cur === id) return true
+          cur = data.nodes[cur]?.parent
+        }
+        return false
+      })
       try { page = editor(store, store.change({ action: 'delete', id }, Number(match[3]))) }
       catch (error) { await ctx.reply(error instanceof Error ? error.message : 'Не удалось сохранить прайс.'); return }
+      await refreshPriceMessages(ctx.telegram, [...removed, data.nodes[id]?.parent ?? 'root'])
     } else page = editor(store, id)
     try { await ctx.editMessageText(page.text, { reply_markup: page.reply_markup }) }
     catch (error) {
@@ -98,25 +149,56 @@ export function registerPriceMenuAdmin(bot: Telegraf, resolveStore: () => PriceM
     const cancel = /^\/cancel(?:@\w+)?(?:\s|$)/.test(text)
     if (text.startsWith('/') && (input.action !== 'welcome' || !isReply || cancel)) {
       inputs.delete(ctx.from.id)
+      drafts.delete(ctx.from.id)
       if (cancel) { await ctx.reply('Изменение отменено. /price_menu — управление прайсом.'); return }
       return next()
     }
-    if (!isReply) return next()
+    if (!isReply) {
+      // Ответ не привязан к запросу: написанное не теряем — держим черновик.
+      // Само сообщение уходит дальше по прежнему маршруту (CRM) — как было раньше.
+      drafts.set(ctx.from.id, { action: input.action, id: input.id, value: text })
+      await ctx.reply('Текст сохранён как черновик. Нажмите «Сохранить черновик» или ответьте на запрос выше.', {
+        reply_markup: { inline_keyboard: [[{ text: '💾 Сохранить черновик', callback_data: `pm:commit:${input.action}:${input.id}` }]] },
+      })
+      return next()
+    }
     inputs.delete(ctx.from.id)
     if (input.expires < Date.now()) { await ctx.reply('Время ввода истекло. Откройте /price_menu заново.'); return }
+    const store = resolveStore()
+    // Написанное не теряем: при неудаче текст остаётся черновиком.
+    drafts.set(ctx.from.id, { action: input.action, id: input.id, value: text })
+    const saved = await saveText(ctx, store, input.action, input.id, text, input.revision)
+    if (saved.ok) { drafts.delete(ctx.from.id); return }
+    await replyWithDraft(ctx, { action: input.action, id: input.id, value: text }, saved.error)
+  })
+
+  /** Сохраняет текст и обновляет ранее отправленные покупателям сообщения. */
+  async function saveText(
+    ctx: Context,
+    store: PriceMenuStore,
+    action: Input['action'],
+    id: string,
+    value: string,
+    revision: number,
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
     try {
-      const store = resolveStore()
-      const id = store.change({ action: input.action, id: input.id, value: text }, input.revision)
-      if (input.action === 'welcome') {
-        await ctx.reply(`Приветствие сохранено. Покупатели увидят:\n\n${getClientWelcomeText(store)}`, {
+      const savedId = store.change({ action, id, value }, revision)
+      const node = store.snapshot().nodes[savedId]
+      const length = node?.text?.length ?? 0
+      if (action === 'welcome') {
+        await ctx.reply(`Приветствие сохранено (${getClientWelcomeText(store).length} символов). Покупатели увидят:\n\n${preview(getClientWelcomeText(store))}`, {
           reply_markup: { inline_keyboard: [[{ text: 'К управлению прайсом', callback_data: 'pm:view:root' }]] },
         })
-        return
+        await refreshPriceMessages(ctx.telegram, [WELCOME_NODE])
+        return { ok: true }
       }
-      const page = editor(store, id)
-      await ctx.reply(`Сохранено.\n\n${page.text}`, { reply_markup: page.reply_markup })
+      const page = editor(store, savedId)
+      await ctx.reply(`Сохранено.${length ? ` Текст раздела — ${length} символов.` : ''}\n\n${page.text}`, { reply_markup: page.reply_markup })
+      // Ранее отправленные сообщения с этим разделом приводим к тому же тексту.
+      await refreshPriceMessages(ctx.telegram, [savedId, store.snapshot().nodes[savedId]?.parent ?? 'root'])
+      return { ok: true }
     } catch (error) {
-      await ctx.reply(error instanceof Error ? error.message : 'Не удалось сохранить прайс. Откройте /price_menu и повторите.')
+      return { ok: false, error: error instanceof Error ? error.message : 'Не удалось сохранить прайс. Откройте /price_menu и повторите.' }
     }
-  })
+  }
 }

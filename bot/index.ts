@@ -5,7 +5,7 @@ initSentry()
 import { Telegraf, Markup } from 'telegraf'
 import { message } from 'telegraf/filters'
 import { setupClientHandlers } from '../webhooks/telegram'
-import { buildClientWelcome, buildQuickEntry } from './price-menu'
+import { buildClientWelcome, buildQuickEntry, sendClientWelcome } from './price-menu'
 import { isBotAdmin } from '../lib/bot-admin-access'
 import { auditedAliasUpsert, auditedAliasDelete } from '../lib/price-alias'
 import { startScheduler, isRunning as schedulerRunning } from './scheduler'
@@ -394,11 +394,10 @@ bot.command('audit_attrs', async (ctx) => {
 // Новый участник группы — приветствие с прайсом в личку.
 bot.on(message('new_chat_members'), async (ctx) => {
   if (!WEBAPP_URL) return
-  const welcome = buildClientWelcome()
   for (const member of ctx.message.new_chat_members) {
     if (member.is_bot) continue
     try {
-      await bot.telegram.sendMessage(member.id, welcome.text, { reply_markup: welcome.reply_markup })
+      await sendClientWelcome(bot.telegram, member.id)
     } catch {
       // Пользователь мог не начать диалог с ботом — игнорируем
     }
