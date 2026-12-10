@@ -66,7 +66,7 @@ it('shares the saved welcome between the web API and Telegram across a restart',
     const current = { text: botText, revision: 2 }
     expect(await restarted.request('get')).toEqual({ status: 200, payload: current })
     expect(await restarted.request('put', { text: 'Устаревший черновик', revision: 1 })).toEqual({ status: 409, payload: current })
-    for (const body of [null, { text: '  ', revision: 2 }, { text: 'x'.repeat(3501), revision: 2 }, { text: 'x', revision: -1 }]) {
+    for (const body of [null, { text: '  ', revision: 2 }, { text: 'x'.repeat(4097), revision: 2 }, { text: 'x', revision: -1 }]) {
       expect((await restarted.request('put', body)).status).toBe(422)
     }
     expect(await restarted.request('get')).toEqual({ status: 200, payload: current })

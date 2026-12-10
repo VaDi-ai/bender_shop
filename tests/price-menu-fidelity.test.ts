@@ -51,12 +51,12 @@ const BASE_NODES = {
 }
 
 describe('текст раздела не теряется', () => {
-  it('не принимает больше 3500 символов за одно сообщение и говорит об этом прямо', async () => {
+  it('не принимает больше 4096 символов за одно сообщение и говорит об этом прямо', async () => {
     const { store } = await load()
     const price = new store.PriceMenuStore(menuFile, { root: { title: 'Прайс', parent: 'home' } })
     const tooLong = 'iPhone 18 Pro — 188 000 ₽\n'.repeat(160)
-    expect(tooLong.length).toBeGreaterThan(3500)
-    expect(() => price.change({ action: 'text', id: 'root', value: tooLong }, 0)).toThrow(/3500/)
+    expect(tooLong.length).toBeGreaterThan(4096)
+    expect(() => price.change({ action: 'text', id: 'root', value: tooLong }, 0)).toThrow(/4096/)
     expect(price.snapshot().nodes.root!.text).toBeUndefined()
   })
   it('собирает длинный текст частями и не теряет ни строки', async () => {
@@ -68,14 +68,14 @@ describe('текст раздела не теряется', () => {
     price.change({ action: 'append', id: 'root', value: parts[2]! }, 2)
     expect(price.snapshot().nodes.root!.text).toBe(parts.join('\n'))
   })
-  it('не теряет текст, превышающий прежний предел в 3500 символов, если он дописан частями', async () => {
+  it('не теряет текст, превышающий предел одного сообщения, если он дописан частями', async () => {
     const { store } = await load()
     const price = new store.PriceMenuStore(menuFile, { root: { title: 'Прайс', parent: 'home' } })
     const chunk = 'iPhone 18 Pro — 188 000 ₽\n'.repeat(100)
     price.change({ action: 'text', id: 'root', value: chunk }, 0)
     price.change({ action: 'append', id: 'root', value: chunk }, 1)
     const text = price.snapshot().nodes.root!.text!
-    expect(text.length).toBeGreaterThan(3500)
+    expect(text.length).toBeGreaterThan(4096)
     expect(text.split('\n').filter(Boolean)).toHaveLength(200)
   })
   it('дописывает текст частями, не затирая предыдущие строки', async () => {

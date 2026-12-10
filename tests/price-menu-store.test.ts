@@ -35,11 +35,11 @@ describe('persistent manual menu', () => {
   })
   it('rejects out-of-range and blank greetings without replacing the saved greeting', () => {
     const store = new PriceMenuStore(file, defaults)
-    store.change({ action: 'welcome', id: 'root', value: 'a'.repeat(3500) }, 0)
+    store.change({ action: 'welcome', id: 'root', value: 'a'.repeat(4096) }, 0)
     const previous = store.snapshot()
     expect(() => store.change({ action: 'welcome', id: 'root', value: '' }, 1)).toThrow('непустым')
     expect(() => store.change({ action: 'welcome', id: 'root', value: ' \n ' }, 1)).toThrow('непустым')
-    expect(() => store.change({ action: 'welcome', id: 'root', value: 'x'.repeat(3501) }, 1)).toThrow('3500')
+    expect(() => store.change({ action: 'welcome', id: 'root', value: 'x'.repeat(4097) }, 1)).toThrow('4096')
     expect(store.snapshot()).toEqual(previous)
     expect(new PriceMenuStore(file, defaults).snapshot()).toEqual(previous)
   })
@@ -69,7 +69,7 @@ describe('persistent manual menu', () => {
     for (const change of [
       { action: 'title' as const, id: 'apple', value: ' ' },
       { action: 'add' as const, id: 'root', value: 'x'.repeat(65) },
-      { action: 'text' as const, id: 'apple', value: 'x'.repeat(3501) },
+      { action: 'text' as const, id: 'apple', value: 'x'.repeat(4097) },
     ]) expect(() => store.change(change, 1)).toThrow()
     expect(store.snapshot().revision).toBe(1)
     expect(new PriceMenuStore(file, defaults).snapshot()).toEqual(store.snapshot())
