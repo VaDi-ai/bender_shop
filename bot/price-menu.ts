@@ -184,18 +184,145 @@ export function recordPriceMessage(
   nodeId: string,
   home: PriceHomeVariant,
   extraIds: number[] = [],
+  staleIds: number[] = [],
 ): void {
-  try { getPriceMenuViews().record(chatId, messageId, { messageId, nodeId, home, extraIds }) }
+  try { getPriceMenuViews().record(chatId, messageId, { messageId, nodeId, home, extraIds, staleIds }) }
   catch { /* реестр не критичен для показа текста */ }
+}
+
+type TelegramFailure = { response?: { error_code?: number; description?: string } }
+
+/** Сообщения не существует: покупатель удалил его сам. */
+function isMissingMessage(error: unknown): boolean {
+  const response = (error as TelegramFailure)?.response
+  return response?.error_code === 400 && /not found/i.test(response.description ?? '')
+}
+
+/** Telegram отказал в удалении: сообщение старше 48 часов, убрать его уже нельзя. */
+function isTooOldToDelete(error: unknown): boolean {
+  const response = (error as TelegramFailure)?.response
+  return response?.error_code === 400 && /can't be deleted|cannot be deleted/i.test(response.description ?? '')
+}
+
+/** Итог обновления ранее отправленных сообщений. */
+export type PriceRefreshResult = {
+  updated: number
+  partial: number
+  stale: number
+  tooOld: number
+  cleared: number
+}
+
+type ContinuationSync = {
+  extraIds: number[]
+  staleIds: number[]
+  failed: number
+  tooOld: number
+  cleared: number
+}
+
+/**
+ * Чем переписываем сообщение, которое Telegram не даёт удалить.
+ * Пустой текст Telegram не принимает: сообщение должно содержать хотя бы один
+ * видимый символ, поэтому невидимые варианты пробуются по очереди.
+ */
+export const BLANK_MESSAGE_CANDIDATES = ['\u3164', '\u200B']
+
+/** Очищает сообщение, которое нельзя удалить, чтобы покупатель не видел старый текст. */
+async function clearMessage(telegram: Telegram, chatId: number, messageId: number): Promise<boolean> {
+  for (const blank of BLANK_MESSAGE_CANDIDATES) {
+    try {
+      await telegram.editMessageText(chatId, messageId, undefined, blank)
+      return true
+    } catch (error) {
+      const response = (error as TelegramFailure)?.response
+      // Сообщение уже очищено прошлой правкой — это не отказ.
+      if (response?.error_code === 400 && /not modified/i.test(response.description ?? '')) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Приводит сообщения-продолжения к текущему тексту раздела.
+ * Существующие сообщения переписываются на месте: покупатель не получает новых
+ * уведомлений и не видит дубликатов. Сообщения, которые убрать не удалось,
+ * не теряются — их идентификаторы остаются в реестре, удаление повторяется.
+ */
+async function syncContinuations(
+  telegram: Telegram,
+  chatId: number,
+  chunks: string[],
+  existingIds: number[],
+  staleIds: number[],
+): Promise<ContinuationSync> {
+  const extraIds: number[] = []
+  const stale: number[] = []
+  let failed = 0
+  let tooOld = 0
+  let cleared = 0
+
+  const drop = async (id: number): Promise<void> => {
+    try { await telegram.deleteMessage(chatId, id) }
+    catch (error) {
+      if (isMissingMessage(error)) return
+      stale.push(id)
+      failed++
+      if (isTooOldToDelete(error)) {
+        tooOld++
+        // Убрать такое сообщение уже нельзя: переписываем его, чтобы покупатель не видел старые цены.
+        if (await clearMessage(telegram, chatId, id)) cleared++
+      }
+    }
+  }
+  const send = async (chunk: string): Promise<void> => {
+    try {
+      const id = messageIdOf(await telegram.sendMessage(chatId, chunk))
+      if (id !== undefined) extraIds.push(id)
+      else failed++
+    } catch { failed++ }
+  }
+
+  const total = Math.max(chunks.length, existingIds.length)
+  let resendFrom = -1
+  for (let index = 0; index < total; index++) {
+    const chunk = chunks[index]
+    const existing = existingIds[index]
+    if (chunk === undefined) {
+      if (existing !== undefined) await drop(existing)
+      continue
+    }
+    if (existing === undefined) { resendFrom = index; break }
+    try {
+      await telegram.editMessageText(chatId, existing, undefined, chunk)
+      extraIds.push(existing)
+    } catch (error) {
+      if (isMissingMessage(error)) { resendFrom = index; break }
+      // Правка не прошла: сообщение остаётся прежним, но бот о нём знает.
+      extraIds.push(existing)
+      failed++
+    }
+  }
+  if (resendFrom >= 0) {
+    // Ниже по чату порядок уже не восстановить: старые убираем, новые отправляем по порядку.
+    for (let i = resendFrom; i < existingIds.length; i++) {
+      const id = existingIds[i]
+      if (id !== undefined) await drop(id)
+    }
+    for (let i = resendFrom; i < chunks.length; i++) await send(chunks[i]!)
+  }
+  for (const id of staleIds) await drop(id)
+
+  return { extraIds, staleIds: stale, failed, tooOld, cleared }
 }
 
 /**
  * Обновляет ранее отправленные сообщения прайса, в которых показывался раздел.
  * Без этого правка раздела оставалась бы только у того, кто открыл его заново.
  */
-export async function refreshPriceMessages(telegram: Telegram, nodeIds: string[]): Promise<number> {
+export async function refreshPriceMessages(telegram: Telegram, nodeIds: string[]): Promise<PriceRefreshResult> {
   const registry = getPriceMenuViews()
-  let updated = 0
+  const result: PriceRefreshResult = { updated: 0, partial: 0, stale: 0, tooOld: 0, cleared: 0 }
   for (const { chatId, messageId, view } of registry.list()) {
     if (!nodeIds.includes(view.nodeId)) continue
     const render = view.nodeId === WELCOME_NODE
@@ -206,30 +333,32 @@ export async function refreshPriceMessages(telegram: Telegram, nodeIds: string[]
       await telegram.editMessageText(chatId, messageId, undefined, render.first.text, {
         reply_markup: render.first.reply_markup,
       })
-      const extraIds: number[] = []
-      for (let i = 0; i < Math.max(render.rest.length, view.extraIds.length); i++) {
-        const chunk = render.rest[i]
-        const existing = view.extraIds[i]
-        if (chunk !== undefined) {
-          if (existing !== undefined) {
-            await telegram.editMessageText(chatId, existing, undefined, chunk).catch(() => undefined)
-            extraIds.push(existing)
-          } else {
-            const sent = await telegram.sendMessage(chatId, chunk)
-            const id = messageIdOf(sent)
-            if (id !== undefined) extraIds.push(id)
-          }
-        } else if (existing !== undefined) {
-          await telegram.deleteMessage(chatId, existing).catch(() => undefined)
-        }
+    } catch (error) {
+      if (!isMissingMessage(error)) continue
+      // Покупатель удалил сообщение: убираем продолжения и забываем запись.
+      const remaining: number[] = []
+      for (const id of [...view.extraIds, ...view.staleIds]) {
+        try { await telegram.deleteMessage(chatId, id) }
+        catch (deleteError) { if (!isMissingMessage(deleteError)) remaining.push(id) }
       }
-      registry.record(chatId, messageId, { messageId, nodeId: view.nodeId, home: view.home, extraIds })
-      updated++
-    } catch {
-      // Сообщение могло быть удалено покупателем — пропускаем.
+      if (remaining.length) {
+        registry.record(chatId, messageId, {
+          messageId, nodeId: view.nodeId, home: view.home, extraIds: [], staleIds: remaining,
+        })
+      } else registry.forget(chatId, messageId)
+      continue
     }
+    const sync = await syncContinuations(telegram, chatId, render.rest, view.extraIds, view.staleIds)
+    registry.record(chatId, messageId, {
+      messageId, nodeId: view.nodeId, home: view.home, extraIds: sync.extraIds, staleIds: sync.staleIds,
+    })
+    result.stale += sync.staleIds.length
+    result.tooOld += sync.tooOld
+    result.cleared += sync.cleared
+    if (sync.failed > 0) result.partial++
+    else result.updated++
   }
-  return updated
+  return result
 }
 
 
@@ -304,18 +433,14 @@ export function registerPriceMenuHandlers(bot: Telegraf, getQuickHome?: (userId:
       if (response?.error_code === 400 && response.description?.startsWith('Bad Request: message is not modified')) return
       throw error
     }
-    // Продолжения длинного текста: прежние удаляем, новые отправляем.
-    for (const old of previous?.extraIds ?? []) {
-      await ctx.telegram.deleteMessage(msg.chat.id, old).catch(() => undefined)
-    }
-    const extraIds: number[] = []
-    for (const chunk of render.rest) {
-      try {
-        const sent = await ctx.telegram.sendMessage(msg.chat.id, chunk)
-        const id = messageIdOf(sent)
-        if (id !== undefined) extraIds.push(id)
-      } catch { /* покупатель мог заблокировать бота */ }
-    }
-    recordPriceMessage(msg.chat.id, msg.message_id, nodeId === 'home' ? WELCOME_NODE : nodeId, home, extraIds)
+    // Продолжения длинного текста: прежние переписываем на месте, лишние убираем.
+    const sync = await syncContinuations(
+      ctx.telegram, msg.chat.id, render.rest,
+      previous?.extraIds ?? [], previous?.staleIds ?? [],
+    )
+    recordPriceMessage(
+      msg.chat.id, msg.message_id, nodeId === 'home' ? WELCOME_NODE : nodeId, home,
+      sync.extraIds, sync.staleIds,
+    )
   })
 }

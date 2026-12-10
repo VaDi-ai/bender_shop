@@ -2,7 +2,7 @@ import type { Context, Telegraf } from 'telegraf'
 import type { InlineKeyboardButton } from 'telegraf/types'
 import {
   getClientWelcomeText, getPriceMenuStore, refreshPriceMessages,
-  WELCOME_NODE, type PriceMenuPage,
+  WELCOME_NODE, type PriceMenuPage, type PriceRefreshResult,
 } from './price-menu'
 import type { PriceMenuStore } from './price-menu-store'
 import { MAX_INPUT_TEXT } from './price-menu-store'
@@ -29,6 +29,24 @@ function preview(text: string | undefined): string {
   if (text === undefined) return 'Текст пока не заполнен.'
   if (text.length <= PREVIEW_LIMIT) return text
   return `${text.slice(0, PREVIEW_LIMIT)}… (всего ${text.length} символов)`
+}
+
+/** Частичное обновление не считается выполненным: администратор видит, что именно не удалось. */
+function partialNotice(result: PriceRefreshResult): string {
+  const parts = ['⚠️ У ' + result.partial + ' покупателей раздел обновился не полностью.']
+  if (result.stale > 0) parts.push('Старых сообщений убрать не удалось: ' + result.stale + '.')
+  if (result.tooOld > 0) {
+    parts.push('Из них старше 48 часов: ' + result.tooOld + ' — Telegram их удалить не даёт.')
+    if (result.cleared > 0) {
+      parts.push('Очищено, чтобы покупатель не видел старые цены: ' + result.cleared + '.')
+    }
+    if (result.cleared < result.tooOld) {
+      parts.push('Очистить не удалось: ' + (result.tooOld - result.cleared)
+        + ' — покупатель продолжает видеть старый текст.')
+    }
+  }
+  if (result.stale > 0) parts.push('Бот запомнил эти сообщения и попробует убрать их при следующей правке.')
+  return parts.join(' ')
 }
 
 function editor(store: PriceMenuStore, requestedId: string): PriceMenuPage {
@@ -132,7 +150,8 @@ export function registerPriceMenuAdmin(bot: Telegraf, resolveStore: () => PriceM
       })
       try { page = editor(store, store.change({ action: 'delete', id }, Number(match[3]))) }
       catch (error) { await ctx.reply(error instanceof Error ? error.message : 'Не удалось сохранить прайс.'); return }
-      await refreshPriceMessages(ctx.telegram, [...removed, data.nodes[id]?.parent ?? 'root'])
+      const refreshed = await refreshPriceMessages(ctx.telegram, [...removed, data.nodes[id]?.parent ?? 'root'])
+      if (refreshed.partial > 0) await ctx.reply(partialNotice(refreshed))
     } else page = editor(store, id)
     try { await ctx.editMessageText(page.text, { reply_markup: page.reply_markup }) }
     catch (error) {
@@ -189,14 +208,16 @@ export function registerPriceMenuAdmin(bot: Telegraf, resolveStore: () => PriceM
         await ctx.reply(`Приветствие сохранено (${getClientWelcomeText(store).length} символов). Покупатели увидят:\n\n${preview(getClientWelcomeText(store))}`, {
           reply_markup: { inline_keyboard: [[{ text: 'К управлению прайсом', callback_data: 'pm:view:root' }]] },
         })
-        await refreshPriceMessages(ctx.telegram, [WELCOME_NODE])
+        const refreshed = await refreshPriceMessages(ctx.telegram, [WELCOME_NODE])
+        if (refreshed.partial > 0) await ctx.reply(partialNotice(refreshed))
         return { ok: true }
       }
       const page = editor(store, savedId)
       await ctx.reply(`Сохранено.${length ? ` Текст раздела — ${length} символов.` : ''}\n\n${page.text}`, { reply_markup: page.reply_markup })
       // Ранее отправленные сообщения с этим разделом приводим к тому же тексту.
-      await refreshPriceMessages(ctx.telegram, [savedId, store.snapshot().nodes[savedId]?.parent ?? 'root'])
-      return { ok: true }
+      const refreshed = await refreshPriceMessages(ctx.telegram, [savedId, store.snapshot().nodes[savedId]?.parent ?? 'root'])
+      if (refreshed.partial > 0) await ctx.reply(partialNotice(refreshed))
+    return { ok: true }
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : 'Не удалось сохранить прайс. Откройте /price_menu и повторите.' }
     }

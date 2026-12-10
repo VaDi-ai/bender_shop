@@ -134,7 +134,7 @@ describe('вывод одинаков на всех устройствах', () 
     const api = vi.fn().mockResolvedValue({ message_id: 77 })
     const telegram = { editMessageText: api, sendMessage: api, deleteMessage: api } as never
     const updated = await menu.refreshPriceMessages(telegram, ['apple'])
-    expect(updated).toBe(1)
+    expect(updated.updated).toBe(1)
     expect(api.mock.calls[0]![0]).toBe(555)
     expect(api.mock.calls[0]![1]).toBe(42)
     expect(api.mock.calls[0]![3]).toContain('Apple')
@@ -145,7 +145,7 @@ describe('вывод одинаков на всех устройствах', () 
     writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [] } })
     const api = vi.fn().mockResolvedValue({ message_id: 77 })
     const telegram = { editMessageText: api, sendMessage: api, deleteMessage: api } as never
-    expect(await menu.refreshPriceMessages(telegram, ['samsung'])).toBe(0)
+    expect((await menu.refreshPriceMessages(telegram, ['samsung'])).updated).toBe(0)
     expect(api).not.toHaveBeenCalled()
   })
   it('обновляет приветствие покупателей после его правки', async () => {
@@ -154,7 +154,7 @@ describe('вывод одинаков на всех устройствах', () 
     writeViews({ '777:11': { messageId: 11, nodeId: menu.WELCOME_NODE, home: 'client', extraIds: [] } })
     const api = vi.fn().mockResolvedValue({ message_id: 78 })
     const telegram = { editMessageText: api, sendMessage: api, deleteMessage: api } as never
-    expect(await menu.refreshPriceMessages(telegram, [menu.WELCOME_NODE])).toBe(1)
+    expect((await menu.refreshPriceMessages(telegram, [menu.WELCOME_NODE])).updated).toBe(1)
     expect(api.mock.calls[0]![3]).toContain('Добро пожаловать')
   })
   it('подхватывает правку раздела, сделанную вне процесса бота', async () => {
@@ -167,7 +167,7 @@ describe('вывод одинаков на всех устройствах', () 
     const outside = JSON.parse(fs.readFileSync(menuFile, 'utf8'))
     outside.nodes.apple.text = 'Новый прайс'
     fs.writeFileSync(menuFile, JSON.stringify(outside, null, 2))
-    expect(await menu.refreshPriceMessages(telegram, ['apple'])).toBe(1)
+    expect((await menu.refreshPriceMessages(telegram, ['apple'])).updated).toBe(1)
     expect(api.mock.calls[api.mock.calls.length - 1]![3]).toContain('Новый прайс')
   })
 })
@@ -176,15 +176,15 @@ describe('реестр отправленных сообщений', () => {
   it('запоминает и переживает перезапуск процесса', async () => {
     const { views } = await load()
     const registry = new views.PriceMenuViews(viewsFile)
-    registry.record(1, 2, { messageId: 2, nodeId: 'apple', home: 'client', extraIds: [3] })
+    registry.record(1, 2, { messageId: 2, nodeId: 'apple', home: 'client', extraIds: [3], staleIds: [] })
     const restored = new views.PriceMenuViews(viewsFile)
-    expect(restored.get(1, 2)).toEqual({ messageId: 2, nodeId: 'apple', home: 'client', extraIds: [3] })
+    expect(restored.get(1, 2)).toEqual({ messageId: 2, nodeId: 'apple', home: 'client', extraIds: [3], staleIds: [] })
     expect(restored.list()).toHaveLength(1)
   })
   it('переживает удаление сообщения покупателем', async () => {
     const { views } = await load()
     const registry = new views.PriceMenuViews(viewsFile)
-    registry.record(1, 2, { messageId: 2, nodeId: 'apple', home: 'client', extraIds: [] })
+    registry.record(1, 2, { messageId: 2, nodeId: 'apple', home: 'client', extraIds: [], staleIds: [] })
     registry.forget(1, 2)
     expect(new views.PriceMenuViews(viewsFile).list()).toHaveLength(0)
   })
@@ -228,6 +228,137 @@ describe('навигация покупателя и реестр', () => {
     await bot.handleUpdate(update)
     const editCalls = api.mock.calls.filter(call => call[0] === 'editMessageText')
     expect(editCalls).toHaveLength(0)
+  })
+})
+
+describe('сообщения, которые убрать не удалось', () => {
+  const failure = (code: number, description: string) =>
+    Object.assign(new Error(description), { response: { error_code: code, description } })
+
+  it('не теряет идентификатор сообщения, которое Telegram удалить не дал', async () => {
+    const { menu, views } = await load()
+    writeMenu(BASE_NODES)
+    // Раздел сократился: продолжение больше не нужно, а сообщению покупателя больше 48 часов.
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [43], staleIds: [] } })
+    const edit = vi.fn().mockResolvedValue({ message_id: 42 })
+    const telegram = {
+      editMessageText: edit,
+      sendMessage: vi.fn().mockResolvedValue({ message_id: 99 }),
+      deleteMessage: vi.fn().mockRejectedValue(failure(400, "Bad Request: message can't be deleted")),
+    } as never
+    const result = await menu.refreshPriceMessages(telegram, ['apple'])
+    expect(result).toEqual({ updated: 0, partial: 1, stale: 1, tooOld: 1, cleared: 1 })
+    expect(edit).toHaveBeenCalledWith(555, 43, undefined, menu.BLANK_MESSAGE_CANDIDATES[0])
+    expect(new views.PriceMenuViews(viewsFile).get(555, 42))
+      .toEqual({ messageId: 42, nodeId: 'apple', home: 'client', extraIds: [], staleIds: [43] })
+  })
+
+  it('повторяет удаление при следующей правке', async () => {
+    const { menu, views } = await load()
+    writeMenu(BASE_NODES)
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [], staleIds: [43] } })
+    const remove = vi.fn().mockResolvedValue(true)
+    const telegram = {
+      editMessageText: vi.fn().mockResolvedValue({ message_id: 42 }),
+      sendMessage: vi.fn().mockResolvedValue({ message_id: 99 }),
+      deleteMessage: remove,
+    } as never
+    const result = await menu.refreshPriceMessages(telegram, ['apple'])
+    expect(remove).toHaveBeenCalledWith(555, 43)
+    expect(result).toEqual({ updated: 1, partial: 0, stale: 0, tooOld: 0, cleared: 0 })
+    expect(new views.PriceMenuViews(viewsFile).get(555, 42)?.staleIds).toEqual([])
+  })
+
+  it('не считает обновление выполненным, если правка продолжения не прошла', async () => {
+    const { menu, views } = await load()
+    const long = 'Строка прайса — 12 000 ₽\n'.repeat(400)
+    writeMenu({ ...BASE_NODES, apple: { title: 'Apple', parent: 'root', text: long } })
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [43], staleIds: [] } })
+    const edit = vi.fn(async (_chatId: number, messageId: number) => {
+      if (messageId === 43) throw failure(429, 'Too Many Requests: retry after 5')
+      return { message_id: messageId }
+    })
+    const telegram = {
+      editMessageText: edit,
+      sendMessage: vi.fn().mockResolvedValue({ message_id: 99 }),
+      deleteMessage: vi.fn(),
+    } as never
+    const result = await menu.refreshPriceMessages(telegram, ['apple'])
+    expect(result.partial).toBe(1)
+    expect(result.updated).toBe(0)
+    expect(new views.PriceMenuViews(viewsFile).get(555, 42)?.extraIds[0]).toBe(43)
+  })
+
+  it('забывает запись, если покупатель удалил сообщение', async () => {
+    const { menu, views } = await load()
+    writeMenu(BASE_NODES)
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [], staleIds: [] } })
+    const telegram = {
+      editMessageText: vi.fn().mockRejectedValue(failure(400, 'Bad Request: message to edit not found')),
+      sendMessage: vi.fn(),
+      deleteMessage: vi.fn(),
+    } as never
+    await menu.refreshPriceMessages(telegram, ['apple'])
+    expect(new views.PriceMenuViews(viewsFile).list()).toHaveLength(0)
+  })
+
+  it('после нажатия ПРАЙС не забывает сообщение, которое убрать не удалось', async () => {
+    const { menu, views } = await load()
+    writeMenu(BASE_NODES)
+    writeViews({ '200:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [43], staleIds: [] } })
+    const bot = new Telegraf('100:LOCAL_TEST_ONLY')
+    bot.botInfo = BOT
+    const api = vi.fn(async (method: string) => {
+      if (method === 'deleteMessage') throw failure(400, "Bad Request: message can't be deleted")
+      return { message_id: 99 }
+    })
+    bot.use(async (ctx, next) => { ctx.telegram.callApi = api as never; return next() })
+    menu.registerPriceMenuHandlers(bot)
+    const update = {
+      update_id: 3,
+      callback_query: {
+        id: 'click3', from: USER, chat_instance: 'private', data: 'price:client:root',
+        message: { message_id: 42, date: 1, from: BOT, chat: { id: USER.id, type: 'private' }, text: 'Меню' },
+      },
+    } as Update
+    await bot.handleUpdate(update)
+    expect(new views.PriceMenuViews(viewsFile).get(USER.id, 42)?.staleIds).toEqual([43])
+  })
+
+  it('если очистить не удалось, сообщение остаётся в реестре', async () => {
+    const { menu, views } = await load()
+    writeMenu(BASE_NODES)
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [43], staleIds: [] } })
+    const edit = vi.fn(async (_chatId: number, messageId: number) => {
+      if (messageId === 43) throw failure(400, 'Bad Request: message text is empty')
+      return { message_id: messageId }
+    })
+    const telegram = {
+      editMessageText: edit,
+      sendMessage: vi.fn().mockResolvedValue({ message_id: 99 }),
+      deleteMessage: vi.fn().mockRejectedValue(failure(400, "Bad Request: message can't be deleted")),
+    } as never
+    const result = await menu.refreshPriceMessages(telegram, ['apple'])
+    expect(result.cleared).toBe(0)
+    expect(result.tooOld).toBe(1)
+    expect(new views.PriceMenuViews(viewsFile).get(555, 42)?.staleIds).toEqual([43])
+  })
+
+  it('не считает ошибкой повторную очистку того же сообщения', async () => {
+    const { menu } = await load()
+    writeMenu(BASE_NODES)
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [43], staleIds: [] } })
+    const edit = vi.fn(async (_chatId: number, messageId: number) => {
+      if (messageId === 43) throw failure(400, 'Bad Request: message is not modified')
+      return { message_id: messageId }
+    })
+    const telegram = {
+      editMessageText: edit,
+      sendMessage: vi.fn().mockResolvedValue({ message_id: 99 }),
+      deleteMessage: vi.fn().mockRejectedValue(failure(400, "Bad Request: message can't be deleted")),
+    } as never
+    const result = await menu.refreshPriceMessages(telegram, ['apple'])
+    expect(result.cleared).toBe(1)
   })
 })
 

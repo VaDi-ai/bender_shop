@@ -3,16 +3,29 @@ import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 
 /** Что покупатель сейчас видит в конкретном сообщении прайса. */
-export type PriceMenuView = { messageId: number; nodeId: string; home: 'client' | 'quick'; extraIds: number[] }
+export type PriceMenuView = {
+  messageId: number
+  nodeId: string
+  home: 'client' | 'quick'
+  /** Сообщения-продолжения, которые сейчас показывают текст раздела. */
+  extraIds: number[]
+  /** Сообщения, которые бот не смог убрать: идентификаторы сохранены, удаление повторится. */
+  staleIds: number[]
+}
 export type PriceMenuViewsData = { version: 1; revision: number; messages: Record<string, PriceMenuView> }
+/** Формат файла до появления staleIds: поле могло отсутствовать. */
+type StoredView = Omit<PriceMenuView, 'staleIds'> & { staleIds?: number[] }
+type StoredData = { version: number; revision: number; messages: Record<string, StoredView> }
 
-function validate(data: PriceMenuViewsData): void {
+function validate(data: StoredData): void {
   if (data.version !== 1 || !Number.isSafeInteger(data.revision) || data.revision < 0
     || !data.messages || typeof data.messages !== 'object') throw new Error('Некорректный файл состояния прайса')
   for (const [key, view] of Object.entries(data.messages)) {
     if (!/^-?\d+:\d+$/.test(key) || !view || !Number.isSafeInteger(view.messageId) || view.messageId <= 0
       || typeof view.nodeId !== 'string' || !view.nodeId
       || !Array.isArray(view.extraIds) || view.extraIds.some(id => !Number.isSafeInteger(id))
+      || (view.staleIds !== undefined
+        && (!Array.isArray(view.staleIds) || view.staleIds.some(id => !Number.isSafeInteger(id))))
       || (view.home !== 'client' && view.home !== 'quick')) {
       throw new Error('Некорректная запись состояния прайса')
     }
@@ -20,6 +33,20 @@ function validate(data: PriceMenuViewsData): void {
 }
 
 const keyOf = (chatId: number, messageId: number): string => `${chatId}:${messageId}`
+
+function normalize(messages: Record<string, StoredView>): Record<string, PriceMenuView> {
+  const result: Record<string, PriceMenuView> = {}
+  for (const [key, view] of Object.entries(messages)) {
+    result[key] = {
+      messageId: view.messageId,
+      nodeId: view.nodeId,
+      home: view.home,
+      extraIds: [...view.extraIds],
+      staleIds: [...(view.staleIds ?? [])],
+    }
+  }
+  return result
+}
 
 /**
  * Реестр сообщений прайса, уже отправленных покупателям.
@@ -30,12 +57,17 @@ const keyOf = (chatId: number, messageId: number): string => `${chatId}:${messag
 export class PriceMenuViews {
   private data: PriceMenuViewsData
   constructor(private readonly file: string | undefined) {
-    this.data = { version: 1, revision: 0, messages: {} }
+    let messages: Record<string, StoredView> = {}
+    let revision = 0
     if (file) {
-      try { this.data = JSON.parse(fs.readFileSync(file, 'utf8')) as PriceMenuViewsData }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+      try {
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as StoredData
+        validate(parsed)
+        messages = parsed.messages
+        revision = parsed.revision
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
     }
-    validate(this.data)
+    this.data = { version: 1, revision, messages: normalize(messages) }
   }
   snapshot(): PriceMenuViewsData { return structuredClone(this.data) }
   get(chatId: number, messageId: number): PriceMenuView | undefined {
@@ -45,7 +77,13 @@ export class PriceMenuViews {
     const data = this.snapshot()
     const key = keyOf(chatId, messageId)
     if (!Object.prototype.hasOwnProperty.call(data.messages, key)) data.revision++
-    data.messages[key] = { messageId: view.messageId, nodeId: view.nodeId, home: view.home, extraIds: [...view.extraIds] }
+    data.messages[key] = {
+      messageId: view.messageId,
+      nodeId: view.nodeId,
+      home: view.home,
+      extraIds: [...view.extraIds],
+      staleIds: [...view.staleIds],
+    }
     validate(data)
     this.write(data)
     this.data = data
@@ -63,7 +101,7 @@ export class PriceMenuViews {
   list(): Array<{ chatId: number; messageId: number; view: PriceMenuView }> {
     return Object.entries(this.data.messages).map(([key, view]) => {
       const [chatId, messageId] = key.split(':').map(Number) as [number, number]
-      return { chatId, messageId, view: view as PriceMenuView }
+      return { chatId, messageId, view }
     })
   }
   private write(data: PriceMenuViewsData): void {
