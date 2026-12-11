@@ -204,10 +204,18 @@ function isTooOldToDelete(error: unknown): boolean {
   return response?.error_code === 400 && /can't be deleted|cannot be deleted/i.test(response.description ?? '')
 }
 
+/** Telegram отвечает так, когда сообщение уже показывает этот же текст: отказа нет. */
+function isNotModified(error: unknown): boolean {
+  const response = (error as TelegramFailure)?.response
+  return response?.error_code === 400 && /not modified/i.test(response.description ?? '')
+}
+
 /** Итог обновления ранее отправленных сообщений. */
 export type PriceRefreshResult = {
   updated: number
   partial: number
+  /** Главное сообщение переписать не удалось: покупатель видит прежний текст раздела. */
+  mainFailed: number
   stale: number
   tooOld: number
   cleared: number
@@ -235,9 +243,8 @@ async function clearMessage(telegram: Telegram, chatId: number, messageId: numbe
       await telegram.editMessageText(chatId, messageId, undefined, blank)
       return true
     } catch (error) {
-      const response = (error as TelegramFailure)?.response
       // Сообщение уже очищено прошлой правкой — это не отказ.
-      if (response?.error_code === 400 && /not modified/i.test(response.description ?? '')) return true
+      if (isNotModified(error)) return true
     }
   }
   return false
@@ -322,31 +329,37 @@ async function syncContinuations(
  */
 export async function refreshPriceMessages(telegram: Telegram, nodeIds: string[]): Promise<PriceRefreshResult> {
   const registry = getPriceMenuViews()
-  const result: PriceRefreshResult = { updated: 0, partial: 0, stale: 0, tooOld: 0, cleared: 0 }
+  const result: PriceRefreshResult = { updated: 0, partial: 0, mainFailed: 0, stale: 0, tooOld: 0, cleared: 0 }
   for (const { chatId, messageId, view } of registry.list()) {
     if (!nodeIds.includes(view.nodeId)) continue
     const render = view.nodeId === WELCOME_NODE
       ? buildClientWelcomeRender()
       : buildPriceMenuRender(view.nodeId, view.home)
     if (!render) continue
+    let mainFailed = false
     try {
       await telegram.editMessageText(chatId, messageId, undefined, render.first.text, {
         reply_markup: render.first.reply_markup,
       })
     } catch (error) {
-      if (!isMissingMessage(error)) continue
-      // Покупатель удалил сообщение: убираем продолжения и забываем запись.
-      const remaining: number[] = []
-      for (const id of [...view.extraIds, ...view.staleIds]) {
-        try { await telegram.deleteMessage(chatId, id) }
-        catch (deleteError) { if (!isMissingMessage(deleteError)) remaining.push(id) }
+      if (isMissingMessage(error)) {
+        // Покупатель удалил сообщение: убираем продолжения и забываем запись.
+        const remaining: number[] = []
+        for (const id of [...view.extraIds, ...view.staleIds]) {
+          try { await telegram.deleteMessage(chatId, id) }
+          catch (deleteError) { if (!isMissingMessage(deleteError)) remaining.push(id) }
+        }
+        if (remaining.length) {
+          registry.record(chatId, messageId, {
+            messageId, nodeId: view.nodeId, home: view.home, extraIds: [], staleIds: remaining,
+          })
+        } else registry.forget(chatId, messageId)
+        continue
       }
-      if (remaining.length) {
-        registry.record(chatId, messageId, {
-          messageId, nodeId: view.nodeId, home: view.home, extraIds: [], staleIds: remaining,
-        })
-      } else registry.forget(chatId, messageId)
-      continue
+      // Главное сообщение уже показывает текущий текст — отказа нет, идём к продолжениям.
+      // Любой другой отказ не глушится: просмотр не пропускается целиком, продолжения приводим
+      // к текущему тексту, а администратор узнаёт, что главное сообщение осталось прежним.
+      if (!isNotModified(error)) mainFailed = true
     }
     const sync = await syncContinuations(telegram, chatId, render.rest, view.extraIds, view.staleIds)
     registry.record(chatId, messageId, {
@@ -355,7 +368,8 @@ export async function refreshPriceMessages(telegram: Telegram, nodeIds: string[]
     result.stale += sync.staleIds.length
     result.tooOld += sync.tooOld
     result.cleared += sync.cleared
-    if (sync.failed > 0) result.partial++
+    if (mainFailed) result.mainFailed++
+    if (sync.failed > 0 || mainFailed) result.partial++
     else result.updated++
   }
   return result
@@ -429,9 +443,8 @@ export function registerPriceMenuHandlers(bot: Telegraf, getQuickHome?: (userId:
         reply_markup: render.first.reply_markup,
       })
     } catch (error) {
-      const response = (error as { response?: { error_code?: number; description?: string } })?.response
-      if (response?.error_code === 400 && response.description?.startsWith('Bad Request: message is not modified')) return
-      throw error
+      // Сообщение уже показывает этот текст: отказа нет — продолжения всё равно приводим к текущему.
+      if (!isNotModified(error)) throw error
     }
     // Продолжения длинного текста: прежние переписываем на месте, лишние убираем.
     const sync = await syncContinuations(

@@ -34,6 +34,10 @@ function preview(text: string | undefined): string {
 /** Частичное обновление не считается выполненным: администратор видит, что именно не удалось. */
 function partialNotice(result: PriceRefreshResult): string {
   const parts = ['⚠️ У ' + result.partial + ' покупателей раздел обновился не полностью.']
+  if (result.mainFailed > 0) {
+    parts.push('Главное сообщение переписать не удалось: ' + result.mainFailed
+      + ' — покупатель видит прежний текст раздела.')
+  }
   if (result.stale > 0) parts.push('Старых сообщений убрать не удалось: ' + result.stale + '.')
   if (result.tooOld > 0) {
     parts.push('Из них старше 48 часов: ' + result.tooOld + ' — Telegram их удалить не даёт.')

@@ -247,7 +247,7 @@ describe('сообщения, которые убрать не удалось', 
       deleteMessage: vi.fn().mockRejectedValue(failure(400, "Bad Request: message can't be deleted")),
     } as never
     const result = await menu.refreshPriceMessages(telegram, ['apple'])
-    expect(result).toEqual({ updated: 0, partial: 1, stale: 1, tooOld: 1, cleared: 1 })
+    expect(result).toEqual({ updated: 0, partial: 1, mainFailed: 0, stale: 1, tooOld: 1, cleared: 1 })
     expect(edit).toHaveBeenCalledWith(555, 43, undefined, menu.BLANK_MESSAGE_CANDIDATES[0])
     expect(new views.PriceMenuViews(viewsFile).get(555, 42))
       .toEqual({ messageId: 42, nodeId: 'apple', home: 'client', extraIds: [], staleIds: [43] })
@@ -265,7 +265,7 @@ describe('сообщения, которые убрать не удалось', 
     } as never
     const result = await menu.refreshPriceMessages(telegram, ['apple'])
     expect(remove).toHaveBeenCalledWith(555, 43)
-    expect(result).toEqual({ updated: 1, partial: 0, stale: 0, tooOld: 0, cleared: 0 })
+    expect(result).toEqual({ updated: 1, partial: 0, mainFailed: 0, stale: 0, tooOld: 0, cleared: 0 })
     expect(new views.PriceMenuViews(viewsFile).get(555, 42)?.staleIds).toEqual([])
   })
 
@@ -359,6 +359,114 @@ describe('сообщения, которые убрать не удалось', 
     } as never
     const result = await menu.refreshPriceMessages(telegram, ['apple'])
     expect(result.cleared).toBe(1)
+  })
+})
+
+describe('отказ правки главного сообщения', () => {
+  const failure = (code: number, description: string) =>
+    Object.assign(new Error(description), { response: { error_code: code, description } })
+
+  it('не пропускает просмотр, если главное сообщение уже показывает текущий текст', async () => {
+    const { menu } = await load()
+    const long = 'Строка прайса — 12 000 ₽\n'.repeat(400)
+    writeMenu({ ...BASE_NODES, apple: { title: 'Apple', parent: 'root', text: long } })
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [43], staleIds: [] } })
+    const render = menu.buildPriceMenuRender('apple', 'client')!
+    const edit = vi.fn(async (_chatId: number, messageId: number) => {
+      if (messageId === 42) throw failure(400, 'Bad Request: message is not modified')
+      return { message_id: messageId }
+    })
+    const telegram = {
+      editMessageText: edit,
+      sendMessage: vi.fn().mockResolvedValue({ message_id: 44 }),
+      deleteMessage: vi.fn(),
+    } as never
+    const result = await menu.refreshPriceMessages(telegram, ['apple'])
+    expect(result).toEqual({ updated: 1, partial: 0, mainFailed: 0, stale: 0, tooOld: 0, cleared: 0 })
+    // Продолжение переписано текущим текстом: старой цены у покупателя не осталось.
+    expect(edit).toHaveBeenCalledWith(555, 43, undefined, render.rest[0])
+  })
+
+  it('не пропускает просмотр и не молчит, если правка главного сообщения отказала', async () => {
+    const { menu } = await load()
+    const long = 'Строка прайса — 12 000 ₽\n'.repeat(400)
+    writeMenu({ ...BASE_NODES, apple: { title: 'Apple', parent: 'root', text: long } })
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [43], staleIds: [] } })
+    const render = menu.buildPriceMenuRender('apple', 'client')!
+    const edit = vi.fn(async (_chatId: number, messageId: number) => {
+      if (messageId === 42) throw failure(429, 'Too Many Requests: retry after 5')
+      return { message_id: messageId }
+    })
+    const telegram = { editMessageText: edit, sendMessage: vi.fn(), deleteMessage: vi.fn() } as never
+    const result = await menu.refreshPriceMessages(telegram, ['apple'])
+    expect(result).toEqual({ updated: 0, partial: 1, mainFailed: 1, stale: 0, tooOld: 0, cleared: 0 })
+    expect(edit).toHaveBeenCalledWith(555, 43, undefined, render.rest[0])
+  })
+
+  it('после нажатия ПРАЙС приводит продолжения к текущему тексту, если главное сообщение не изменилось', async () => {
+    const { menu, views } = await load()
+    const long = 'Строка прайса — 12 000 ₽\n'.repeat(400)
+    writeMenu({ ...BASE_NODES, apple: { title: 'Apple', parent: 'root', text: long } })
+    writeViews({ '200:42': { messageId: 42, nodeId: 'root', home: 'client', extraIds: [43], staleIds: [] } })
+    const render = menu.buildPriceMenuRender('apple', 'client')!
+    const bot = new Telegraf('100:LOCAL_TEST_ONLY')
+    bot.botInfo = BOT
+    const api = vi.fn(async (method: string, payload: { message_id?: number } = {}) => {
+      if (method === 'editMessageText' && payload.message_id === 42) {
+        throw failure(400, 'Bad Request: message is not modified')
+      }
+      return { message_id: 99 }
+    })
+    bot.use(async (ctx, next) => { ctx.telegram.callApi = api as never; return next() })
+    menu.registerPriceMenuHandlers(bot)
+    const update = {
+      update_id: 4,
+      callback_query: {
+        id: 'click4', from: USER, chat_instance: 'private', data: 'price:client:apple',
+        message: { message_id: 42, date: 1, from: BOT, chat: { id: USER.id, type: 'private' }, text: 'Меню' },
+      },
+    } as Update
+    await bot.handleUpdate(update)
+    const continuation = api.mock.calls.filter(call => call[0] === 'editMessageText' && call[1]?.message_id === 43)
+    expect(continuation).toHaveLength(1)
+    expect(continuation[0]![1].text).toBe(render.rest[0])
+    expect(new views.PriceMenuViews(viewsFile).get(USER.id, 42)?.nodeId).toBe('apple')
+  })
+
+  it('сообщает администратору, у скольких покупателей главное сообщение осталось прежним', async () => {
+    const { menu } = await load()
+    vi.stubEnv('ADMIN_IDS', String(ADMIN.id))
+    writeMenu(BASE_NODES)
+    writeViews({ '300:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [], staleIds: [] } })
+    const bot = new Telegraf('100:LOCAL_TEST_ONLY')
+    bot.botInfo = BOT
+    const api = vi.fn(async (method: string, payload: { message_id?: number } = {}) => {
+      if (method === 'editMessageText' && payload.message_id === 42) {
+        throw failure(429, 'Too Many Requests: retry after 5')
+      }
+      return { message_id: 88 }
+    })
+    bot.use(async (ctx, next) => { ctx.telegram.callApi = api as never; return next() })
+    const { registerPriceMenuAdmin } = await import('../bot/price-menu-admin')
+    registerPriceMenuAdmin(bot)
+    await bot.handleUpdate({
+      update_id: 5,
+      callback_query: {
+        id: 'admin1', from: ADMIN, chat_instance: 'private', data: 'pm:text:apple',
+        message: { message_id: 42, date: 1, from: BOT, chat: { id: ADMIN.id, type: 'private' }, text: 'Меню' },
+      },
+    } as Update)
+    await bot.handleUpdate({
+      update_id: 6,
+      message: {
+        message_id: 3, date: 1, from: ADMIN, chat: { id: ADMIN.id, type: 'private' },
+        text: 'iPhone 18 Pro — 188 000 ₽',
+        reply_to_message: { message_id: 88, date: 1, from: BOT, chat: { id: ADMIN.id, type: 'private' }, text: 'Ответьте на это сообщение' },
+      },
+    } as Update)
+    const replies = api.mock.calls.filter(call => call[0] === 'sendMessage').map(call => String(call[1]?.text ?? ''))
+    expect(replies.some(text => text.includes('Главное сообщение переписать не удалось: 1'))).toBe(true)
+    expect(menu.buildPriceMenuRender('apple', 'client')!.first.text).toContain('188 000')
   })
 })
 
