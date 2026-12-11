@@ -5,7 +5,7 @@ initSentry()
 import { Telegraf, Markup } from 'telegraf'
 import { message } from 'telegraf/filters'
 import { setupClientHandlers } from '../webhooks/telegram'
-import { buildClientWelcome, buildQuickEntry, sendClientWelcome } from './price-menu'
+import { buildClientWelcome, buildQuickEntry, sendClientWelcome, sweepAgedContinuations } from './price-menu'
 import { isBotAdmin } from '../lib/bot-admin-access'
 import { auditedAliasUpsert, auditedAliasDelete } from '../lib/price-alias'
 import { startScheduler, isRunning as schedulerRunning } from './scheduler'
@@ -1837,6 +1837,39 @@ setInterval(() => { void runCurrencyNotify(bot.telegram, ADMIN_IDS) }, 60 * 60 *
 // ─── Утренняя сводка цен от поставщиков (11:00 МСК) ─────────────────────────
 
 setInterval(() => { void runMorningSummary(bot.telegram, ADMIN_IDS) }, 15 * 60 * 1000).unref()
+
+// ─── Уборка сообщений-продолжений прайса по возрасту ─────────────────────────
+// Telegram не даёт удалить сообщение старше 48 часов, поэтому продолжения
+// убираются заранее: старых цен у покупателя не остаётся, он открывает прайс заново.
+
+const PRICE_SWEEP_INTERVAL_MS = 30 * 60 * 1000
+const PRICE_SWEEP_NOTICE_INTERVAL_MS = 6 * 60 * 60 * 1000
+let lastPriceSweepNoticeAt = 0
+
+async function sweepPriceContinuations(): Promise<void> {
+  try {
+    const result = await sweepAgedContinuations(bot.telegram)
+    if (result.views === 0) return
+    log.info('Price continuations swept', result)
+    // Сообщения, которые не удалось ни убрать, ни очистить: покупатель видит старые цены.
+    const left = result.failed - result.cleared
+    if (left <= 0) return
+    const now = Date.now()
+    if (now - lastPriceSweepNoticeAt < PRICE_SWEEP_NOTICE_INTERVAL_MS) return
+    lastPriceSweepNoticeAt = now
+    for (const adminId of ADMIN_IDS) {
+      try {
+        await bot.telegram.sendMessage(adminId,
+          `⚠️ Уборка прайса: убрать не удалось ${left} сообщений-продолжений — покупатели продолжают видеть старые цены. Бот попробует снова.`)
+      } catch { /* ignore */ }
+    }
+  } catch (err) {
+    log.error('Price continuation sweep error', { error: err instanceof Error ? err.message : String(err) })
+  }
+}
+
+setInterval(() => { void sweepPriceContinuations() }, PRICE_SWEEP_INTERVAL_MS).unref()
+setTimeout(() => { void sweepPriceContinuations() }, 10_000)
 
 // ─── AI авто-режим по расписанию ─────────────────────────────────────────────
 

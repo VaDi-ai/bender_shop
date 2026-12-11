@@ -11,10 +11,14 @@ export type PriceMenuView = {
   extraIds: number[]
   /** Сообщения, которые бот не смог убрать: идентификаторы сохранены, удаление повторится. */
   staleIds: number[]
+  /** Когда отправлено каждое сообщение-продолжение (мс epoch): нужно для уборки по возрасту. */
+  sentAt: Record<string, number>
 }
 export type PriceMenuViewsData = { version: 1; revision: number; messages: Record<string, PriceMenuView> }
-/** Формат файла до появления staleIds: поле могло отсутствовать. */
-type StoredView = Omit<PriceMenuView, 'staleIds'> & { staleIds?: number[] }
+/** Формат файла до появления staleIds и sentAt: полей могло не быть. */
+type StoredView = Omit<PriceMenuView, 'staleIds' | 'sentAt'> & { staleIds?: number[]; sentAt?: Record<string, number> }
+/** Запись на вход: меток времени могло ещё не быть. */
+export type PriceMenuViewInput = Omit<PriceMenuView, 'sentAt'> & { sentAt?: Record<string, number> }
 type StoredData = { version: number; revision: number; messages: Record<string, StoredView> }
 
 function validate(data: StoredData): void {
@@ -26,6 +30,9 @@ function validate(data: StoredData): void {
       || !Array.isArray(view.extraIds) || view.extraIds.some(id => !Number.isSafeInteger(id))
       || (view.staleIds !== undefined
         && (!Array.isArray(view.staleIds) || view.staleIds.some(id => !Number.isSafeInteger(id))))
+      || (view.sentAt !== undefined
+        && (typeof view.sentAt !== 'object' || view.sentAt === null
+          || Object.entries(view.sentAt).some(([id, at]) => !/^\d+$/.test(id) || !Number.isSafeInteger(at) || at < 0)))
       || (view.home !== 'client' && view.home !== 'quick')) {
       throw new Error('Некорректная запись состояния прайса')
     }
@@ -43,6 +50,7 @@ function normalize(messages: Record<string, StoredView>): Record<string, PriceMe
       home: view.home,
       extraIds: [...view.extraIds],
       staleIds: [...(view.staleIds ?? [])],
+      sentAt: { ...(view.sentAt ?? {}) },
     }
   }
   return result
@@ -73,7 +81,7 @@ export class PriceMenuViews {
   get(chatId: number, messageId: number): PriceMenuView | undefined {
     return this.data.messages[keyOf(chatId, messageId)]
   }
-  record(chatId: number, messageId: number, view: PriceMenuView): void {
+  record(chatId: number, messageId: number, view: PriceMenuViewInput): void {
     const data = this.snapshot()
     const key = keyOf(chatId, messageId)
     if (!Object.prototype.hasOwnProperty.call(data.messages, key)) data.revision++
@@ -83,6 +91,7 @@ export class PriceMenuViews {
       home: view.home,
       extraIds: [...view.extraIds],
       staleIds: [...view.staleIds],
+      sentAt: { ...(view.sentAt ?? {}) },
     }
     validate(data)
     this.write(data)

@@ -178,7 +178,7 @@ describe('реестр отправленных сообщений', () => {
     const registry = new views.PriceMenuViews(viewsFile)
     registry.record(1, 2, { messageId: 2, nodeId: 'apple', home: 'client', extraIds: [3], staleIds: [] })
     const restored = new views.PriceMenuViews(viewsFile)
-    expect(restored.get(1, 2)).toEqual({ messageId: 2, nodeId: 'apple', home: 'client', extraIds: [3], staleIds: [] })
+    expect(restored.get(1, 2)).toEqual({ messageId: 2, nodeId: 'apple', home: 'client', extraIds: [3], staleIds: [], sentAt: {} })
     expect(restored.list()).toHaveLength(1)
   })
   it('переживает удаление сообщения покупателем', async () => {
@@ -250,7 +250,7 @@ describe('сообщения, которые убрать не удалось', 
     expect(result).toEqual({ updated: 0, partial: 1, mainFailed: 0, stale: 1, tooOld: 1, cleared: 1 })
     expect(edit).toHaveBeenCalledWith(555, 43, undefined, menu.BLANK_MESSAGE_CANDIDATES[0])
     expect(new views.PriceMenuViews(viewsFile).get(555, 42))
-      .toEqual({ messageId: 42, nodeId: 'apple', home: 'client', extraIds: [], staleIds: [43] })
+      .toEqual({ messageId: 42, nodeId: 'apple', home: 'client', extraIds: [], staleIds: [43], sentAt: {} })
   })
 
   it('повторяет удаление при следующей правке', async () => {
@@ -467,6 +467,124 @@ describe('отказ правки главного сообщения', () => {
     const replies = api.mock.calls.filter(call => call[0] === 'sendMessage').map(call => String(call[1]?.text ?? ''))
     expect(replies.some(text => text.includes('Главное сообщение переписать не удалось: 1'))).toBe(true)
     expect(menu.buildPriceMenuRender('apple', 'client')!.first.text).toContain('188 000')
+  })
+})
+
+describe('уборка сообщений-продолжений по возрасту', () => {
+  const HOUR = 60 * 60 * 1000
+  const NOW = 1_800_000_000_000
+  const failure = (code: number, description: string) =>
+    Object.assign(new Error(description), { response: { error_code: code, description } })
+
+  it('убирает продолжения старше суток и не трогает главное сообщение', async () => {
+    const { menu, views } = await load()
+    writeMenu(BASE_NODES)
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [43, 44], staleIds: [],
+      sentAt: { '43': NOW - 25 * HOUR, '44': NOW - 2 * HOUR } } })
+    const remove = vi.fn().mockResolvedValue(true)
+    const edit = vi.fn().mockResolvedValue({ message_id: 42 })
+    const telegram = { deleteMessage: remove, editMessageText: edit, sendMessage: vi.fn() } as never
+    const result = await menu.sweepAgedContinuations(telegram, NOW)
+    expect(result).toEqual({ views: 1, deleted: 2, failed: 0, cleared: 0 })
+    expect(remove.mock.calls).toEqual([[555, 43], [555, 44]])
+    expect(edit).not.toHaveBeenCalled()
+    const view = new views.PriceMenuViews(viewsFile).get(555, 42)!
+    expect(view.nodeId).toBe('apple')
+    expect(view.extraIds).toEqual([])
+    expect(view.staleIds).toEqual([])
+    expect(view.sentAt).toEqual({})
+  })
+
+  it('не трогает продолжения моложе суток', async () => {
+    const { menu } = await load()
+    writeMenu(BASE_NODES)
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [43], staleIds: [],
+      sentAt: { '43': NOW - 2 * HOUR } } })
+    const remove = vi.fn().mockResolvedValue(true)
+    const telegram = { deleteMessage: remove, editMessageText: vi.fn(), sendMessage: vi.fn() } as never
+    const result = await menu.sweepAgedContinuations(telegram, NOW)
+    expect(result).toEqual({ views: 0, deleted: 0, failed: 0, cleared: 0 })
+    expect(remove).not.toHaveBeenCalled()
+  })
+
+  it('сообщение без метки времени считается устаревшим', async () => {
+    const { menu } = await load()
+    writeMenu(BASE_NODES)
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [43], staleIds: [] } })
+    const remove = vi.fn().mockResolvedValue(true)
+    const telegram = { deleteMessage: remove, editMessageText: vi.fn(), sendMessage: vi.fn() } as never
+    const result = await menu.sweepAgedContinuations(telegram, NOW)
+    expect(result).toEqual({ views: 1, deleted: 1, failed: 0, cleared: 0 })
+    expect(remove).toHaveBeenCalledWith(555, 43)
+  })
+
+  it('если удалить нельзя, сообщение очищается и убирается из реестра', async () => {
+    const { menu, views } = await load()
+    writeMenu(BASE_NODES)
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [43], staleIds: [],
+      sentAt: { '43': NOW - 49 * HOUR } } })
+    const remove = vi.fn().mockRejectedValue(failure(400, "Bad Request: message can't be deleted"))
+    const edit = vi.fn().mockResolvedValue({ message_id: 43 })
+    const telegram = { deleteMessage: remove, editMessageText: edit, sendMessage: vi.fn() } as never
+    const result = await menu.sweepAgedContinuations(telegram, NOW)
+    expect(result).toEqual({ views: 1, deleted: 0, failed: 1, cleared: 1 })
+    expect(edit).toHaveBeenCalledWith(555, 43, undefined, menu.BLANK_MESSAGE_CANDIDATES[0])
+    const view = new views.PriceMenuViews(viewsFile).get(555, 42)!
+    expect(view.extraIds).toEqual([])
+    expect(view.staleIds).toEqual([])
+    expect(view.sentAt).toEqual({})
+  })
+
+  it('если очистить не удалось, сообщение остаётся в реестре с меткой времени', async () => {
+    const { menu, views } = await load()
+    writeMenu(BASE_NODES)
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [43], staleIds: [],
+      sentAt: { '43': NOW - 49 * HOUR } } })
+    const remove = vi.fn().mockRejectedValue(failure(400, "Bad Request: message can't be deleted"))
+    const edit = vi.fn().mockRejectedValue(failure(400, 'Bad Request: message text is empty'))
+    const telegram = { deleteMessage: remove, editMessageText: edit, sendMessage: vi.fn() } as never
+    const result = await menu.sweepAgedContinuations(telegram, NOW)
+    expect(result).toEqual({ views: 1, deleted: 0, failed: 1, cleared: 0 })
+    const view = new views.PriceMenuViews(viewsFile).get(555, 42)!
+    expect(view.extraIds).toEqual([])
+    expect(view.staleIds).toEqual([43])
+    expect(view.sentAt).toEqual({ '43': NOW - 49 * HOUR })
+  })
+
+  it('переписанное на месте продолжение не молодеет', async () => {
+    const { menu, views } = await load()
+    const long = 'Строка прайса — 12 000 ₽\n'.repeat(400)
+    writeMenu({ ...BASE_NODES, apple: { title: 'Apple', parent: 'root', text: long } })
+    const sentAt = { '43': 1_700_000_000_000 }
+    writeViews({ '555:42': { messageId: 42, nodeId: 'apple', home: 'client', extraIds: [43], staleIds: [], sentAt } })
+    const telegram = {
+      editMessageText: vi.fn().mockResolvedValue({ message_id: 43 }),
+      sendMessage: vi.fn().mockResolvedValue({ message_id: 99 }),
+      deleteMessage: vi.fn(),
+    } as never
+    await menu.refreshPriceMessages(telegram, ['apple'])
+    const view = new views.PriceMenuViews(viewsFile).get(555, 42)!
+    // Переписанное на месте сообщение сохраняет исходное время отправки,
+    // новые продолжения получают текущее.
+    expect(view.extraIds).toContain(43)
+    expect(view.sentAt['43']).toBe(sentAt['43'])
+    for (const id of view.extraIds) {
+      if (id !== 43) expect(view.sentAt[id]).toBeGreaterThan(sentAt['43']!)
+    }
+  })
+
+  it('новое продолжение получает время отправки', async () => {
+    const { menu, views } = await load()
+    const long = 'Строка прайса — 12 000 ₽\n'.repeat(400)
+    writeMenu({ ...BASE_NODES, apple: { title: 'Apple', parent: 'root', text: long } })
+    let next = 50
+    const send = vi.fn(async () => ({ message_id: next++ }))
+    const telegram = { sendMessage: send, editMessageText: vi.fn(), deleteMessage: vi.fn() } as never
+    const before = Date.now()
+    await menu.sendPriceMenu(telegram, 555, 'apple', 'client')
+    const view = new views.PriceMenuViews(viewsFile).get(555, 50)!
+    expect(view.extraIds.length).toBeGreaterThan(0)
+    for (const id of view.extraIds) expect(view.sentAt[id]).toBeGreaterThanOrEqual(before)
   })
 })
 

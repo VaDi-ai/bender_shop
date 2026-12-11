@@ -185,8 +185,9 @@ export function recordPriceMessage(
   home: PriceHomeVariant,
   extraIds: number[] = [],
   staleIds: number[] = [],
+  sentAt: Record<string, number> = {},
 ): void {
-  try { getPriceMenuViews().record(chatId, messageId, { messageId, nodeId, home, extraIds, staleIds }) }
+  try { getPriceMenuViews().record(chatId, messageId, { messageId, nodeId, home, extraIds, staleIds, sentAt }) }
   catch { /* реестр не критичен для показа текста */ }
 }
 
@@ -224,6 +225,7 @@ export type PriceRefreshResult = {
 type ContinuationSync = {
   extraIds: number[]
   staleIds: number[]
+  sentAt: Record<string, number>
   failed: number
   tooOld: number
   cleared: number
@@ -262,18 +264,27 @@ async function syncContinuations(
   chunks: string[],
   existingIds: number[],
   staleIds: number[],
+  sentAt: Record<string, number>,
+  now: number = Date.now(),
 ): Promise<ContinuationSync> {
   const extraIds: number[] = []
   const stale: number[] = []
+  const nextSentAt: Record<string, number> = {}
   let failed = 0
   let tooOld = 0
   let cleared = 0
 
+  // Переписанное на месте сообщение не молодеет: время его отправки остаётся прежним.
+  const keep = (id: number): void => {
+    const at = sentAt[id]
+    if (at !== undefined) nextSentAt[id] = at
+  }
   const drop = async (id: number): Promise<void> => {
     try { await telegram.deleteMessage(chatId, id) }
     catch (error) {
       if (isMissingMessage(error)) return
       stale.push(id)
+      keep(id)
       failed++
       if (isTooOldToDelete(error)) {
         tooOld++
@@ -285,7 +296,7 @@ async function syncContinuations(
   const send = async (chunk: string): Promise<void> => {
     try {
       const id = messageIdOf(await telegram.sendMessage(chatId, chunk))
-      if (id !== undefined) extraIds.push(id)
+      if (id !== undefined) { extraIds.push(id); nextSentAt[id] = now }
       else failed++
     } catch { failed++ }
   }
@@ -303,10 +314,12 @@ async function syncContinuations(
     try {
       await telegram.editMessageText(chatId, existing, undefined, chunk)
       extraIds.push(existing)
+      keep(existing)
     } catch (error) {
       if (isMissingMessage(error)) { resendFrom = index; break }
       // Правка не прошла: сообщение остаётся прежним, но бот о нём знает.
       extraIds.push(existing)
+      keep(existing)
       failed++
     }
   }
@@ -320,7 +333,7 @@ async function syncContinuations(
   }
   for (const id of staleIds) await drop(id)
 
-  return { extraIds, staleIds: stale, failed, tooOld, cleared }
+  return { extraIds, staleIds: stale, sentAt: nextSentAt, failed, tooOld, cleared }
 }
 
 /**
@@ -350,8 +363,14 @@ export async function refreshPriceMessages(telegram: Telegram, nodeIds: string[]
           catch (deleteError) { if (!isMissingMessage(deleteError)) remaining.push(id) }
         }
         if (remaining.length) {
+          const remainingSentAt: Record<string, number> = {}
+          for (const id of remaining) {
+            const at = view.sentAt[id]
+            if (at !== undefined) remainingSentAt[id] = at
+          }
           registry.record(chatId, messageId, {
-            messageId, nodeId: view.nodeId, home: view.home, extraIds: [], staleIds: remaining,
+            messageId, nodeId: view.nodeId, home: view.home,
+            extraIds: [], staleIds: remaining, sentAt: remainingSentAt,
           })
         } else registry.forget(chatId, messageId)
         continue
@@ -361,9 +380,10 @@ export async function refreshPriceMessages(telegram: Telegram, nodeIds: string[]
       // к текущему тексту, а администратор узнаёт, что главное сообщение осталось прежним.
       if (!isNotModified(error)) mainFailed = true
     }
-    const sync = await syncContinuations(telegram, chatId, render.rest, view.extraIds, view.staleIds)
+    const sync = await syncContinuations(telegram, chatId, render.rest, view.extraIds, view.staleIds, view.sentAt)
     registry.record(chatId, messageId, {
-      messageId, nodeId: view.nodeId, home: view.home, extraIds: sync.extraIds, staleIds: sync.staleIds,
+      messageId, nodeId: view.nodeId, home: view.home,
+      extraIds: sync.extraIds, staleIds: sync.staleIds, sentAt: sync.sentAt,
     })
     result.stale += sync.staleIds.length
     result.tooOld += sync.tooOld
@@ -376,6 +396,55 @@ export async function refreshPriceMessages(telegram: Telegram, nodeIds: string[]
 }
 
 
+/**
+ * Сколько живут сообщения-продолжения прайса.
+ * Telegram не даёт удалить сообщение старше 48 часов, поэтому продолжения убираются
+ * заранее: старых цен у покупателя не остаётся, он открывает прайс заново.
+ */
+export const CONTINUATION_TTL_MS = 24 * 60 * 60 * 1000
+
+/** Итог уборки сообщений-продолжений по возрасту. */
+export type PriceSweepResult = { views: number; deleted: number; failed: number; cleared: number }
+
+/**
+ * Убирает сообщения-продолжения, которые живут дольше CONTINUATION_TTL_MS.
+ * Уборка идёт по всему просмотру: устарело самое старое продолжение — убираются все,
+ * чтобы покупатель не видел середину списка. Главное сообщение с кнопками не трогается.
+ * Сообщение без метки времени датировать нечем — оно считается устаревшим.
+ */
+export async function sweepAgedContinuations(telegram: Telegram, now: number = Date.now()): Promise<PriceSweepResult> {
+  const registry = getPriceMenuViews()
+  const result: PriceSweepResult = { views: 0, deleted: 0, failed: 0, cleared: 0 }
+  for (const { chatId, messageId, view } of registry.list()) {
+    const ids = [...view.extraIds, ...view.staleIds]
+    if (!ids.length) continue
+    const oldest = Math.min(...ids.map(id => view.sentAt[id] ?? 0))
+    if (now - oldest < CONTINUATION_TTL_MS) continue
+    result.views++
+    const remaining: number[] = []
+    const remainingSentAt: Record<string, number> = {}
+    for (const id of ids) {
+      try {
+        await telegram.deleteMessage(chatId, id)
+        result.deleted++
+      } catch (error) {
+        if (isMissingMessage(error)) continue
+        result.failed++
+        // Убрать нельзя: пробуем очистить, чтобы покупатель не видел старые цены.
+        if (isTooOldToDelete(error) && await clearMessage(telegram, chatId, id)) { result.cleared++; continue }
+        remaining.push(id)
+        const at = view.sentAt[id]
+        if (at !== undefined) remainingSentAt[id] = at
+      }
+    }
+    registry.record(chatId, messageId, {
+      messageId, nodeId: view.nodeId, home: view.home,
+      extraIds: [], staleIds: remaining, sentAt: remainingSentAt,
+    })
+  }
+  return result
+}
+
 /** Отправляет раздел покупателю: первый ответ с кнопками + продолжения длинного текста. */
 export async function sendPriceMenu(telegram: Telegram, chatId: number, nodeId: string, home: PriceHomeVariant): Promise<void> {
   const render = buildPriceMenuRender(nodeId, home)
@@ -383,14 +452,16 @@ export async function sendPriceMenu(telegram: Telegram, chatId: number, nodeId: 
   const sent = await telegram.sendMessage(chatId, render.first.text, { reply_markup: render.first.reply_markup })
   const messageId = messageIdOf(sent)
   const extraIds: number[] = []
+  const sentAt: Record<string, number> = {}
+  const now = Date.now()
   for (const chunk of render.rest) {
     try {
       const extra = await telegram.sendMessage(chatId, chunk)
       const id = messageIdOf(extra)
-      if (id !== undefined) extraIds.push(id)
+      if (id !== undefined) { extraIds.push(id); sentAt[id] = now }
     } catch { /* покупатель мог заблокировать бота */ }
   }
-  if (messageId !== undefined) recordPriceMessage(chatId, messageId, nodeId, home, extraIds)
+  if (messageId !== undefined) recordPriceMessage(chatId, messageId, nodeId, home, extraIds, [], sentAt)
 }
 
 /** Приветствие покупателя с кнопкой ПРАЙС. */
@@ -399,14 +470,16 @@ export async function sendClientWelcome(telegram: Telegram, chatId: number): Pro
   const sent = await telegram.sendMessage(chatId, render.first.text, { reply_markup: render.first.reply_markup })
   const messageId = messageIdOf(sent)
   const extraIds: number[] = []
+  const sentAt: Record<string, number> = {}
+  const now = Date.now()
   for (const chunk of render.rest) {
     try {
       const extra = await telegram.sendMessage(chatId, chunk)
       const id = messageIdOf(extra)
-      if (id !== undefined) extraIds.push(id)
+      if (id !== undefined) { extraIds.push(id); sentAt[id] = now }
     } catch { /* ignore */ }
   }
-  if (messageId !== undefined) recordPriceMessage(chatId, messageId, WELCOME_NODE, 'client', extraIds)
+  if (messageId !== undefined) recordPriceMessage(chatId, messageId, WELCOME_NODE, 'client', extraIds, [], sentAt)
 }
 
 export function registerPriceMenuHandlers(bot: Telegraf, getQuickHome?: (userId: number) => PriceMenuPage | Promise<PriceMenuPage>): void {
@@ -449,11 +522,11 @@ export function registerPriceMenuHandlers(bot: Telegraf, getQuickHome?: (userId:
     // Продолжения длинного текста: прежние переписываем на месте, лишние убираем.
     const sync = await syncContinuations(
       ctx.telegram, msg.chat.id, render.rest,
-      previous?.extraIds ?? [], previous?.staleIds ?? [],
+      previous?.extraIds ?? [], previous?.staleIds ?? [], previous?.sentAt ?? {},
     )
     recordPriceMessage(
       msg.chat.id, msg.message_id, nodeId === 'home' ? WELCOME_NODE : nodeId, home,
-      sync.extraIds, sync.staleIds,
+      sync.extraIds, sync.staleIds, sync.sentAt,
     )
   })
 }
