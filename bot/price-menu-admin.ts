@@ -1,7 +1,7 @@
 import type { Context, Telegraf } from 'telegraf'
 import type { InlineKeyboardButton } from 'telegraf/types'
 import {
-  getClientWelcomeText, getPriceMenuStore, refreshPriceMessages, splitPriceText,
+  getClientWelcomeText, getPriceMenuStore, refreshPriceMessages, splitPriceText, stripRepeatedHeading,
   WELCOME_NODE, type PriceMenuPage, type PriceRefreshResult,
 } from './price-menu'
 import type { PriceMenuStore } from './price-menu-store'
@@ -85,7 +85,7 @@ function editor(store: PriceMenuStore, requestedId: string, reserve = 0): PriceM
   return {
     text: compose(
       `Управление прайсом · ${node.title}\n\n`,
-      node.text,
+      node.text === undefined ? undefined : stripRepeatedHeading(node.title, node.text),
       '\n\nВыберите подраздел или действие. Изменения сохраняются после вашего ответа.',
       TELEGRAM_TEXT_LIMIT - `${node.title}\n\n`.length,
       reserve,
