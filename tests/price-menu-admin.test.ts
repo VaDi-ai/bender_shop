@@ -126,3 +126,44 @@ describe('manual price editing access and workflow', () => {
     expect(api).not.toHaveBeenCalled()
   })
 })
+
+describe('текст раздела в админ-панели', () => {
+  const lines = (count: number, prefix: string): string =>
+    Array.from({ length: count }, (_, i) => `${prefix} ${String(i + 1).padStart(4, '0')} — 100 000 ₽`).join('\n')
+
+  it('показывает текст раздела целиком, пока он помещается в сообщение', async () => {
+    const { bot, api } = makeBot()
+    const value = lines(60, 'Позиция')
+    store.change({ action: 'text', id: 'apple', value }, 0)
+    await bot.handleUpdate(click('pm:view:apple'))
+    const sent = api.mock.calls.at(-1)![1].text as string
+    expect(sent).toContain(value)
+    expect(sent).not.toContain('всего')
+    expect(sent.length).toBeLessThanOrEqual(4096)
+  })
+
+  it('длинный текст: начало, пометка и число сообщений покупателя', async () => {
+    const { bot, api } = makeBot()
+    store.change({ action: 'text', id: 'apple', value: lines(120, 'Позиция') }, 0)
+    store.change({ action: 'append', id: 'apple', value: lines(120, 'Позиция') }, 1)
+    store.change({ action: 'append', id: 'apple', value: lines(120, 'Позиция') }, 2)
+    const total = store.snapshot().nodes.apple!.text!.length
+    expect(total).toBeGreaterThan(4096)
+    await bot.handleUpdate(click('pm:view:apple'))
+    const sent = api.mock.calls.at(-1)![1].text as string
+    expect(sent.length).toBeLessThanOrEqual(4096)
+    expect(sent).toContain(`всего ${total} символов`)
+    expect(sent).toContain('покупатель получит текст целиком')
+    expect(sent).toMatch(/сообщений: \d+/)
+    expect(sent.endsWith('Выберите подраздел или действие. Изменения сохраняются после вашего ответа.')).toBe(true)
+  })
+
+  it('ответ после сохранения тоже не длиннее одного сообщения', async () => {
+    const { bot, api } = makeBot()
+    await bot.handleUpdate(click('pm:text:apple'))
+    await bot.handleUpdate(text(lines(120, 'Позиция'), 88))
+    const sent = api.mock.calls.at(-1)![1].text as string
+    expect(sent).toContain('Сохранено.')
+    expect(sent.length).toBeLessThanOrEqual(4096)
+  })
+})

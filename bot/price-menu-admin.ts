@@ -1,11 +1,11 @@
 import type { Context, Telegraf } from 'telegraf'
 import type { InlineKeyboardButton } from 'telegraf/types'
 import {
-  getClientWelcomeText, getPriceMenuStore, refreshPriceMessages,
+  getClientWelcomeText, getPriceMenuStore, refreshPriceMessages, splitPriceText,
   WELCOME_NODE, type PriceMenuPage, type PriceRefreshResult,
 } from './price-menu'
 import type { PriceMenuStore } from './price-menu-store'
-import { MAX_INPUT_TEXT } from './price-menu-store'
+import { MAX_INPUT_TEXT, TELEGRAM_TEXT_LIMIT } from './price-menu-store'
 
 type Input = {
   action: 'add' | 'title' | 'text' | 'append' | 'welcome'
@@ -16,19 +16,30 @@ type Input = {
 }
 type Draft = { action: Input['action']; id: string; value: string }
 
-/** Сколько символов текста показываем в превью — сообщение Telegram не длиннее 4096. */
-const PREVIEW_LIMIT = 1200
-
 // Same explicit administrators as the existing legacy bot management panel.
 function canEdit(ctx: Context): boolean {
   return ctx.chat?.type === 'private' && !!ctx.from
     && (process.env.ADMIN_IDS ?? '').split(',').map(id => id.trim()).includes(String(ctx.from.id))
 }
 
-function preview(text: string | undefined): string {
+/**
+ * Текст раздела показываем целиком, пока он помещается в сообщение админки.
+ * Если текст длиннее — начало и пометка: сколько символов всего и в скольких
+ * сообщениях покупатель получит текст целиком.
+ */
+function preview(text: string | undefined, budget: number, buyerLimit: number): string {
   if (text === undefined) return 'Текст пока не заполнен.'
-  if (text.length <= PREVIEW_LIMIT) return text
-  return `${text.slice(0, PREVIEW_LIMIT)}… (всего ${text.length} символов)`
+  if (text.length <= budget) return text
+  const parts = splitPriceText(text, Math.max(1, buyerLimit)).length
+  const note = `… (всего ${text.length} символов, покупатель получит текст целиком, сообщений: ${parts})`
+  const room = Math.max(0, budget - note.length)
+  return `${text.slice(0, room)}${note}`
+}
+
+/** Собирает сообщение админки так, чтобы оно не превысило предел одного сообщения Telegram. */
+function compose(head: string, text: string | undefined, tail: string, buyerLimit: number, reserve = 0): string {
+  const budget = TELEGRAM_TEXT_LIMIT - head.length - tail.length - reserve
+  return `${head}${preview(text, budget, buyerLimit)}${tail}`
 }
 
 /** Частичное обновление не считается выполненным: администратор видит, что именно не удалось. */
@@ -53,7 +64,7 @@ function partialNotice(result: PriceRefreshResult): string {
   return parts.join(' ')
 }
 
-function editor(store: PriceMenuStore, requestedId: string): PriceMenuPage {
+function editor(store: PriceMenuStore, requestedId: string, reserve = 0): PriceMenuPage {
   const { nodes } = store.snapshot()
   const id = Object.prototype.hasOwnProperty.call(nodes, requestedId) ? requestedId : 'root'
   const node = nodes[id]!
@@ -72,7 +83,13 @@ function editor(store: PriceMenuStore, requestedId: string): PriceMenuPage {
   if (id !== 'root') rows.push([{ text: '🗑 Удалить кнопку', callback_data: `pm:confirm:${id}` }])
   rows.push([{ text: 'Назад', callback_data: id === 'root' ? 'price:quick:home' : `pm:view:${node.parent}` }])
   return {
-    text: `Управление прайсом · ${node.title}\n\n${preview(node.text)}\n\nВыберите подраздел или действие. Изменения сохраняются после вашего ответа.`,
+    text: compose(
+      `Управление прайсом · ${node.title}\n\n`,
+      node.text,
+      '\n\nВыберите подраздел или действие. Изменения сохраняются после вашего ответа.',
+      TELEGRAM_TEXT_LIMIT - `${node.title}\n\n`.length,
+      reserve,
+    ),
     reply_markup: { inline_keyboard: rows },
   }
 }
@@ -126,7 +143,13 @@ export function registerPriceMenuAdmin(bot: Telegraf, resolveStore: () => PriceM
     } else if (action === 'welcome' && id !== 'root') return
     else if (action === 'add' || action === 'title' || action === 'text' || action === 'append' || action === 'welcome') {
       const prompt = action === 'welcome'
-        ? `Сейчас покупатели видят:\n\n${preview(getClientWelcomeText(store))}\n\nОтветьте на это сообщение новым приветствием (до ${MAX_INPUT_TEXT} символов). Переносы строк и эмодзи сохранятся.`
+        ? compose(
+            'Сейчас покупатели видят:\n\n',
+            getClientWelcomeText(store),
+            `\n\nОтветьте на это сообщение новым приветствием (до ${MAX_INPUT_TEXT} символов). Переносы строк и эмодзи сохранятся.`,
+            TELEGRAM_TEXT_LIMIT,
+            'Приветствие покупателя\n\n'.length + '\nОтмена: /cancel'.length,
+          )
         : action === 'add' ? 'Ответьте на это сообщение названием новой кнопки (до 64 символов).'
         : action === 'title' ? 'Ответьте на это сообщение новым названием кнопки (до 64 символов).'
         : action === 'append'
@@ -209,15 +232,21 @@ export function registerPriceMenuAdmin(bot: Telegraf, resolveStore: () => PriceM
       const node = store.snapshot().nodes[savedId]
       const length = node?.text?.length ?? 0
       if (action === 'welcome') {
-        await ctx.reply(`Приветствие сохранено (${getClientWelcomeText(store).length} символов). Покупатели увидят:\n\n${preview(getClientWelcomeText(store))}`, {
+        await ctx.reply(compose(
+          `Приветствие сохранено (${getClientWelcomeText(store).length} символов). Покупатели увидят:\n\n`,
+          getClientWelcomeText(store),
+          '',
+          TELEGRAM_TEXT_LIMIT,
+        ), {
           reply_markup: { inline_keyboard: [[{ text: 'К управлению прайсом', callback_data: 'pm:view:root' }]] },
         })
         const refreshed = await refreshPriceMessages(ctx.telegram, [WELCOME_NODE])
         if (refreshed.partial > 0) await ctx.reply(partialNotice(refreshed))
         return { ok: true }
       }
-      const page = editor(store, savedId)
-      await ctx.reply(`Сохранено.${length ? ` Текст раздела — ${length} символов.` : ''}\n\n${page.text}`, { reply_markup: page.reply_markup })
+      const prefix = `Сохранено.${length ? ` Текст раздела — ${length} символов.` : ''}\n\n`
+      const page = editor(store, savedId, prefix.length)
+      await ctx.reply(`${prefix}${page.text}`, { reply_markup: page.reply_markup })
       // Ранее отправленные сообщения с этим разделом приводим к тому же тексту.
       const refreshed = await refreshPriceMessages(ctx.telegram, [savedId, store.snapshot().nodes[savedId]?.parent ?? 'root'])
       if (refreshed.partial > 0) await ctx.reply(partialNotice(refreshed))
