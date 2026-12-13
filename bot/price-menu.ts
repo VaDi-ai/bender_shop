@@ -135,6 +135,53 @@ export function splitPriceText(text: string, limit: number): string[] {
   return chunks.length ? chunks : ['']
 }
 
+/** Заголовок раздела сравниваем без регистра, лишних пробелов и хвостовой точки. */
+function normalizeHeading(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[–—−]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[:\s]+$/, '')
+}
+
+/**
+ * Заголовок текста повторяет название раздела? Проверяем четыре близких случая:
+ * то же самое, укороченную запись, название с уточнением через «/» и хвост названия.
+ * Позиции с ценами и подзаголовки блоков под правило не попадают.
+ */
+function repeatsHeading(heading: string, section: string): boolean {
+  if (heading === section) return true
+  // «iPhone 18 Pro» в разделе «iPhone 18 Pro / Pro Max».
+  if (heading.length >= 4 && section.startsWith(heading)
+    && /^[ /:·-]/.test(section.slice(heading.length))) return true
+  // «Xiaomi / Redmi» в разделе «Xiaomi»: уточнение через разделитель, без цифр.
+  if (heading.startsWith(section) && /^[ /:·-]/.test(heading.slice(section.length))
+    && !/\d/.test(heading) && /[/-]/.test(heading.slice(section.length))) return true
+  // «СТАЙЛЕРЫ» в разделе «Dyson Стайлеры».
+  if (heading.length >= 4 && section.endsWith(heading)
+    && /[ /:·-]$/.test(section.slice(0, section.length - heading.length))) return true
+  return false
+}
+
+/**
+ * Название раздела уже показано заголовком сообщения. Если текст раздела
+ * начинается с него же — не показываем название второй раз.
+ */
+export function stripRepeatedHeading(title: string, text: string): string {
+  const lines = text.split('\n')
+  const index = lines.findIndex(line => line.trim().length > 0)
+  if (index < 0) return text
+  const heading = normalizeHeading(lines[index]!)
+  const section = normalizeHeading(title)
+  if (!heading || !section || !repeatsHeading(heading, section)) return text
+  let rest = lines.slice(index + 1)
+  while (rest.length > 0 && rest[0]!.trim().length === 0) rest = rest.slice(1)
+  // Текст состоит только из заголовка — показываем как есть.
+  if (rest.join('').trim().length === 0) return text
+  return rest.join('\n')
+}
+
 export function buildPriceMenuRender(nodeId: string, home: PriceHomeVariant): PriceMenuRender | undefined {
   const nodes = getPriceMenuStore().snapshot().nodes
   if (!Object.prototype.hasOwnProperty.call(nodes, nodeId)) return undefined
@@ -149,7 +196,7 @@ export function buildPriceMenuRender(nodeId: string, home: PriceHomeVariant): Pr
   rows.push([{ text: 'Назад', callback_data: `price:${home}:${node.parent}` }])
   const text = nodeId === 'order' && node.text === 'Для заказа откройте магазин в главном меню или напишите менеджеру.'
     ? 'Для оформления заказа напишите @BenderManager.' : node.text
-  const body = text ?? (node.children?.length ? 'Выберите раздел:' : 'Прайс скоро появится.')
+  const body = stripRepeatedHeading(node.title, text ?? (node.children?.length ? 'Выберите раздел:' : 'Прайс скоро появится.'))
   const header = `${node.title}\n\n`
   const parts = splitPriceText(body, Math.max(1, TELEGRAM_TEXT_LIMIT - header.length))
   return {
