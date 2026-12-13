@@ -434,7 +434,6 @@ async function sendPromoNotification(
   const discLabel =
     state.discountType === DiscountType.percent ? `${state.discountValue}%` : fmtPrice(state.discountValue)
   const filter = filterLabel(state.filterType, state.filterValue)
-  const webappUrl = process.env.WEBAPP_URL ?? ''
 
   const text = [
     '🔥 АКЦИЯ В BENDER SHOP!',
@@ -443,7 +442,6 @@ async function sendPromoNotification(
     `Скидка ${discLabel} на ${filter}`,
     '',
     'Успейте купить по выгодной цене!',
-    '👉 Открыть магазин',
   ].join('\n')
 
   const clients = await prisma.client.findMany({
@@ -451,16 +449,14 @@ async function sendPromoNotification(
     select: { externalId: true },
   })
 
-  const inlineKeyboard = webappUrl
-    ? { inline_keyboard: [[{ text: '🛒 В магазин', url: webappUrl }]] }
-    : undefined
+  const priceMenu = Markup.inlineKeyboard([[Markup.button.callback('ПРАЙС', 'price:client:root')]])
 
   let sent = 0
   let failed = 0
 
   for (const c of clients) {
     const result = await sendWithBackoff(() =>
-      ctx.telegram.sendMessage(c.externalId!, text, { reply_markup: inlineKeyboard }),
+      ctx.telegram.sendMessage(c.externalId!, text, priceMenu),
     )
     if (result === 'sent') sent++
     else failed++

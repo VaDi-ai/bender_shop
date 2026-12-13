@@ -5,6 +5,7 @@ initSentry()
 import { Telegraf, Markup } from 'telegraf'
 import { message } from 'telegraf/filters'
 import { setupClientHandlers } from '../webhooks/telegram'
+import { buildClientWelcome, buildQuickEntry, sendClientWelcome, sweepAgedContinuations } from './price-menu'
 import { isBotAdmin } from '../lib/bot-admin-access'
 import { auditedAliasUpsert, auditedAliasDelete } from '../lib/price-alias'
 import { startScheduler, isRunning as schedulerRunning } from './scheduler'
@@ -179,7 +180,9 @@ const MENU_BUTTONS = new Set([
 // ─── Обработка сообщений от клиентов ─────────────────────────────────────────
 // Регистрируется ДО admin-middleware, чтобы клиенты не получали «⛔ Доступ запрещён»
 
-setupClientHandlers(bot)
+setupClientHandlers(bot, () => buildQuickEntry(
+  WEBAPP_URL || ADMIN_URL.replace(/\/admin$/, '/shop'), ADMIN_URL,
+))
 
 // ─── Обработка сообщений из чатов поставщиков ───────────────────────────────
 // Регистрируется ДО admin-middleware, чтобы прайсы от поставщиков обрабатывались.
@@ -254,8 +257,9 @@ async function setAdminChatCommands(adminId: number): Promise<void> {
   try {
     await bot.telegram.setMyCommands([
       { command: 'start', description: 'Главное меню' },
-      { command: 'shop', description: 'Открыть магазин' },
+      { command: 'price', description: 'Прайс' },
       { command: 'admin', description: 'Веб-админка' },
+      { command: 'price_menu', description: 'Управление прайсом' },
     ], { scope: { type: 'chat', chat_id: adminId } })
   } catch (e) {
     log.warn('setMyCommands (admin scope) failed', { adminId, error: e instanceof Error ? e.message : String(e) })
@@ -265,20 +269,6 @@ async function setAdminChatCommands(adminId: number): Promise<void> {
 if (process.env.NODE_ENV === 'production' && !process.env.WEBHOOK_SECRET) {
   throw new Error('WEBHOOK_SECRET is required in production (webhook mode)')
 }
-
-// /start с payload shop или startapp=shop — открыть Mini App
-bot.start(async (ctx, next) => {
-  if (!WEBAPP_URL) return next()
-  const payload = ctx.startPayload ?? ''
-  if (payload === 'shop' || payload === 'startapp=shop') {
-    await ctx.reply(
-      '🛍 Открыть магазин Bender Shop',
-      Markup.inlineKeyboard([[Markup.button.webApp('🛍 Открыть магазин', WEBAPP_URL)]]),
-    )
-    return
-  }
-  return next()
-})
 
 // /admin — вход в веб-админку (Mini App). Кнопку показываем только админам,
 // но это лишь UX: сам мини-апп гейтит по подписи Telegram (requireAdmin).
@@ -401,30 +391,13 @@ bot.command('audit_attrs', async (ctx) => {
   }
 })
 
-// /shop — ответить кнопкой Mini App (любой пользователь)
-bot.command('shop', async (ctx) => {
-  if (!WEBAPP_URL) return
-  await ctx.reply(
-    '🛍 Магазин Bender Shop',
-    Markup.inlineKeyboard([[Markup.button.webApp('🛍 Открыть магазин', WEBAPP_URL)]]),
-  )
-})
-
-// Новый участник группы — приветствие в личку с кнопкой Mini App
+// Новый участник группы — приветствие с прайсом в личку.
 bot.on(message('new_chat_members'), async (ctx) => {
   if (!WEBAPP_URL) return
   for (const member of ctx.message.new_chat_members) {
     if (member.is_bot) continue
     try {
-      await bot.telegram.sendMessage(
-        member.id,
-        'Привет! Я бот магазина Bender Shop 👋\n\nЗдесь ты найдёшь технику по лучшим ценам — iPhone, MacBook, PlayStation, Dyson и многое другое.\n\nОткрой каталог и выбирай 👇\nПо любым вопросам просто напиши мне — отвечу быстро 😊',
-        {
-          reply_markup: {
-            inline_keyboard: [[{ text: '🛍 Открыть магазин', web_app: { url: WEBAPP_URL } }]],
-          },
-        },
-      )
+      await sendClientWelcome(bot.telegram, member.id)
     } catch {
       // Пользователь мог не начать диалог с ботом — игнорируем
     }
@@ -438,7 +411,7 @@ bot.on(message('new_chat_members'), async (ctx) => {
 // перехватывает клиентский флоу в webhooks/telegram.ts.
 bot.start(async (ctx, next) => {
   const userId = ctx.from?.id
-  if (!userId || !(await isBotAdmin(userId))) return next()
+  if (ctx.chat.type !== 'private' || !userId || !(await isBotAdmin(userId))) return next()
   inventoryState.delete(userId)
   broadcastsState.delete(userId)
   segmentsState.delete(userId)
@@ -455,12 +428,10 @@ bot.start(async (ctx, next) => {
     adminKeyboard,
   )
   // Веб-входы: витрина и админка. Старое бот-меню остаётся фолбэком (env-админам).
+  const quickEntry = buildQuickEntry(WEBAPP_URL || ADMIN_URL.replace(/\/admin$/, '/shop'), ADMIN_URL)
   const sent = await ctx.reply(
-    'Быстрый вход:',
-    Markup.inlineKeyboard([[
-      Markup.button.webApp('🛍 Открыть магазин', WEBAPP_URL || ADMIN_URL.replace(/\/admin$/, '/shop')),
-      Markup.button.webApp('🛠 Админка', ADMIN_URL),
-    ]]),
+    quickEntry.text,
+    { reply_markup: quickEntry.reply_markup },
   )
   // Закрепляем свежее сообщение: старый пин Telegram заменяет сам при
   // повторном pin в том же чате. Тихо — уведомление о пине не нужно.
@@ -1610,24 +1581,6 @@ bot.action('back:main', async (ctx) => {
   await ctx.reply(menuText, adminKeyboard)
 })
 
-// ─── /pin — закрепить сообщение с кнопкой Mini App (только для администраторов) ─
-
-bot.command('pin', async (ctx) => {
-  if (!WEBAPP_URL) {
-    await ctx.reply('⚠️ WEBAPP_URL не задан.')
-    return
-  }
-  const sent = await ctx.reply(
-    '🛍 Магазин Bender Shop\n\nТехника по лучшим ценам — iPhone, MacBook, PlayStation, Dyson и многое другое.',
-    Markup.inlineKeyboard([[Markup.button.webApp('🛍 Открыть магазин', WEBAPP_URL)]]),
-  )
-  try {
-    await ctx.pinChatMessage(sent.message_id)
-  } catch {
-    await ctx.reply('⚠️ Не удалось закрепить сообщение (нет прав администратора в чате).')
-  }
-})
-
 // ─── 📦 Товароучёт ────────────────────────────────────────────────────────────
 
 setupInventoryHandlers(bot)
@@ -1712,26 +1665,20 @@ log.info('Bot started')
 // Регистрация команд бота в Telegram
 bot.telegram.setMyCommands([
   { command: 'start', description: 'Главное меню' },
-  { command: 'shop', description: 'Открыть магазин' },
+  { command: 'price', description: 'Прайс' },
 ]).catch((e) => log.error('setMyCommands error', { error: e instanceof Error ? e.message : String(e) }))
 
 // /admin — в списке команд у env-админов на старте; менеджерам из AdminUser
 // то же самое ставится при их /start (setAdminChatCommands).
 void Promise.all(ADMIN_IDS.map(setAdminChatCommands))
 
-// Кнопка-меню Mini App в личных чатах
-if (WEBAPP_URL) {
-  bot.telegram
-    .setChatMenuButton({
-      menuButton: { type: 'web_app', text: '🛍 Магазин', web_app: { url: WEBAPP_URL } },
-    })
-    .catch((e) => log.error('setChatMenuButton error', { error: e instanceof Error ? e.message : String(e) }))
-    // Персональные кнопки админов ставим ПОСЛЕ глобальной, иначе она их перетрёт:
-    // у покупателей остаётся «🛍 Магазин», у админов — «Админка».
-    .then(() => Promise.all(ADMIN_IDS.map(setAdminMenuButton)))
-    .then(() => log.info('Admin menu buttons set', { admins: ADMIN_IDS.length, url: ADMIN_URL }))
-    .catch(() => { /* setAdminMenuButton уже логирует свои ошибки */ })
-}
+// Явно заменяем сохранённую в Telegram кнопку витрины обычным меню команд.
+bot.telegram
+  .setChatMenuButton({ menuButton: { type: 'commands' } })
+  .catch((e) => log.error('setChatMenuButton error', { error: e instanceof Error ? e.message : String(e) }))
+  .then(() => Promise.all(ADMIN_IDS.map(setAdminMenuButton)))
+  .then(() => log.info('Admin menu buttons set', { admins: ADMIN_IDS.length, url: ADMIN_URL }))
+  .catch(() => { /* setAdminMenuButton уже логирует свои ошибки */ })
 
 startScheduler(bot)
 const httpServer = startApiServer(process.env.NODE_ENV === 'production' ? bot : undefined)
@@ -1890,6 +1837,39 @@ setInterval(() => { void runCurrencyNotify(bot.telegram, ADMIN_IDS) }, 60 * 60 *
 // ─── Утренняя сводка цен от поставщиков (11:00 МСК) ─────────────────────────
 
 setInterval(() => { void runMorningSummary(bot.telegram, ADMIN_IDS) }, 15 * 60 * 1000).unref()
+
+// ─── Уборка сообщений-продолжений прайса по возрасту ─────────────────────────
+// Telegram не даёт удалить сообщение старше 48 часов, поэтому продолжения
+// убираются заранее: старых цен у покупателя не остаётся, он открывает прайс заново.
+
+const PRICE_SWEEP_INTERVAL_MS = 30 * 60 * 1000
+const PRICE_SWEEP_NOTICE_INTERVAL_MS = 6 * 60 * 60 * 1000
+let lastPriceSweepNoticeAt = 0
+
+async function sweepPriceContinuations(): Promise<void> {
+  try {
+    const result = await sweepAgedContinuations(bot.telegram)
+    if (result.views === 0) return
+    log.info('Price continuations swept', result)
+    // Сообщения, которые не удалось ни убрать, ни очистить: покупатель видит старые цены.
+    const left = result.failed - result.cleared
+    if (left <= 0) return
+    const now = Date.now()
+    if (now - lastPriceSweepNoticeAt < PRICE_SWEEP_NOTICE_INTERVAL_MS) return
+    lastPriceSweepNoticeAt = now
+    for (const adminId of ADMIN_IDS) {
+      try {
+        await bot.telegram.sendMessage(adminId,
+          `⚠️ Уборка прайса: убрать не удалось ${left} сообщений-продолжений — покупатели продолжают видеть старые цены. Бот попробует снова.`)
+      } catch { /* ignore */ }
+    }
+  } catch (err) {
+    log.error('Price continuation sweep error', { error: err instanceof Error ? err.message : String(err) })
+  }
+}
+
+setInterval(() => { void sweepPriceContinuations() }, PRICE_SWEEP_INTERVAL_MS).unref()
+setTimeout(() => { void sweepPriceContinuations() }, 10_000)
 
 // ─── AI авто-режим по расписанию ─────────────────────────────────────────────
 

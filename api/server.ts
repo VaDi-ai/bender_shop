@@ -288,7 +288,7 @@ export function startApiServer(bot?: Telegraf): Server {
   app.use('/api/promo', promoLimiter)
 
   // ── Админ-API (ADMIN-DESIGN §2, PR-2): initData-auth + AdminUser, свой лимитер внутри ──
-  app.use('/admin/api', adminApiRouter())
+  app.use('/admin/api', adminApiRouter(bot))
 
   // /admin/photos/upload — заливка zip с фотками владельцем магазина.
   // HMAC-подпись от BOT_TOKEN (см. requireAdminHmac ниже) → ADMIN_IDS не

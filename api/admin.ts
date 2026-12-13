@@ -12,6 +12,7 @@
  */
 import crypto from 'crypto'
 import express, { Router, Request, Response, NextFunction } from 'express'
+import type { Telegraf } from 'telegraf'
 import rateLimit from 'express-rate-limit'
 import { prisma } from '../lib/prisma'
 import { Prisma } from '../generated/prisma/client'
@@ -20,6 +21,7 @@ import { logSecurityEvent } from '../lib/security-log'
 import { validateTelegramWebApp } from '../lib/telegram-webapp-auth'
 import { logAdminAction } from '../lib/audit'
 import { validateSupplierInput, supplierDelta } from '../lib/supplier-validation'
+import { MAX_INPUT_TEXT } from '../bot/price-menu-store'
 
 export type AdminRole = 'owner' | 'manager'
 
@@ -431,7 +433,7 @@ function safe(handler: (req: AdminRequest, res: Response) => Promise<void>) {
  */
 const ENRICH_BATCH_MAX = 50
 
-export function adminApiRouter(): Router {
+export function adminApiRouter(bot?: Telegraf): Router {
   const router = express.Router()
   // Админов единицы — лимит скорее от залипшего фронта, чем от людей
   router.use(rateLimit({ windowMs: 60_000, max: 120 }))
@@ -441,6 +443,38 @@ export function adminApiRouter(): Router {
   router.get('/me', (req: AdminRequest, res: Response) => {
     res.json(req.admin)
   })
+
+  router.get('/settings/bot-welcome', safe(async (_req, res) => {
+    const { getPriceMenuStore, DEFAULT_CLIENT_WELCOME_TEXT } = await import('../bot/price-menu')
+    const { welcomeText, revision } = getPriceMenuStore().snapshot()
+    res.json({ text: welcomeText ?? DEFAULT_CLIENT_WELCOME_TEXT, revision })
+  }))
+
+  router.put('/settings/bot-welcome', safe(async (req, res) => {
+    const { text, revision } = req.body ?? {}
+    if (typeof text !== 'string' || !text.trim() || text.length > MAX_INPUT_TEXT) {
+      res.status(422).json({ error: `Введите приветствие длиной до ${MAX_INPUT_TEXT} символов.` })
+      return
+    }
+    if (!Number.isSafeInteger(revision) || revision < 0) {
+      res.status(422).json({ error: 'Откройте приветствие заново, чтобы загрузить текущую версию.' })
+      return
+    }
+    const { getPriceMenuStore, DEFAULT_CLIENT_WELCOME_TEXT } = await import('../bot/price-menu')
+    const store = getPriceMenuStore()
+    const current = store.snapshot()
+    if (current.revision !== revision) {
+      res.status(409).json({ text: current.welcomeText ?? DEFAULT_CLIENT_WELCOME_TEXT, revision: current.revision })
+      return
+    }
+    store.change({ action: 'welcome', id: 'root', value: text }, revision)
+    // Уже отправленные покупателям приветствия приводим к тому же тексту.
+    if (bot) {
+      const { refreshPriceMessages, WELCOME_NODE } = await import('../bot/price-menu')
+      await refreshPriceMessages(bot.telegram, [WELCOME_NODE])
+    }
+    res.json({ text, revision: store.snapshot().revision })
+  }))
 
   router.get('/dashboard', safe(dashboard))
 

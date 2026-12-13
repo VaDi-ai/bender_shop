@@ -39,6 +39,8 @@ import { encryptClientField, decryptClientField, encryptDate, decryptDate } from
 import log, { safeLog } from '../lib/logger'
 import { Sentry } from '../lib/sentry'
 import { isBotAdmin } from '../lib/bot-admin-access'
+import { buildClientWelcome, buildPriceMenuPage, registerPriceMenuHandlers, sendClientWelcome, sendPriceMenu, type PriceMenuPage } from '../bot/price-menu'
+import { registerPriceMenuAdmin } from '../bot/price-menu-admin'
 
 const CRM_GROUP_ID = Number(process.env.CRM_GROUP_ID)
 const ADMIN_IDS = (process.env.ADMIN_IDS ?? '').split(',').map((id) => Number(id.trim()))
@@ -211,7 +213,11 @@ function sourceLabel(source: string): string {
  * и inline-кнопок карточки клиента.
  * ВАЖНО: вызывать ДО admin-middleware в bot/index.ts.
  */
-export function setupClientHandlers(bot: Telegraf): void {
+export function setupClientHandlers(bot: Telegraf, getQuickHome?: () => PriceMenuPage): void {
+  registerPriceMenuAdmin(bot)
+  registerPriceMenuHandlers(bot, getQuickHome && (async (userId) =>
+    await isBotAdmin(userId) ? getQuickHome() : buildClientWelcome()
+  ))
   // ── Обработчик нажатий inline-кнопок ────────────────────────────────────────
 
   const ADMIN_ACTION_PREFIXES = ['cp:', 'seg:', 'st:', 'note:', 'hist:', 'card:', 'edit:', 'crm:', 'tags:', 'ai:']
@@ -712,7 +718,7 @@ export function setupClientHandlers(bot: Telegraf): void {
         if (!client) return ctx.answerCbQuery('Клиент не найден')
 
         if (client.source === 'telegram' && client.externalId) {
-          await ctx.telegram.sendMessage(client.externalId, text)
+          await ctx.telegram.sendMessage(client.externalId, text, Markup.removeKeyboard())
         } else if (client.source === 'avito' && client.externalId) {
           const { sendAvitoMessage } = await import('../lib/avito')
           const avitoChatId = client.externalId.split(':')[1]
@@ -802,14 +808,13 @@ export function setupClientHandlers(bot: Telegraf): void {
     return ctx.reply('Нет активного редактирования.')
   })
 
-  // ── Команда /shop — открыть Mini App ────────────────────────────────────────
-
-  bot.command('shop', (ctx) => {
-    const webAppUrl = process.env.WEBAPP_URL ?? `http://localhost:${process.env.API_PORT ?? 3000}/shop`
-    return ctx.reply(
-      '🛍️ Добро пожаловать в Bender Shop!',
-      Markup.keyboard([[Markup.button.webApp('🛒 Открыть магазин', webAppUrl)]]).resize(),
-    )
+  // Сохранённая команда /shop тоже открывает действующий прайс.
+  bot.command(['shop', 'price'], async (ctx) => {
+    if (ctx.chat.type !== 'private') return
+    if (ctx.command === 'shop') {
+      await ctx.reply('Теперь цены доступны в прайсе ниже.', Markup.removeKeyboard())
+    }
+    await sendPriceMenu(ctx.telegram, ctx.chat.id, 'root', 'client')
   })
 
   // ── Заказ из Mini App (web_app_data) ─────────────────────────────────────────
@@ -1209,31 +1214,13 @@ async function handleClientMessage(
       })
     }
 
-    // Приветственное сообщение для нового клиента
-    if (isNewClient) {
-      const webAppUrl = process.env.WEBAPP_URL
+    const isStart = /^\/start(?:@\w+)?(?:\s|$)/.test(text)
+    if (isNewClient || isStart) {
       try {
-        const welcomeText = [
-          'Привет! 👋 Добро пожаловать в Bender Shop!',
-          '',
-          '🛍 У нас можно купить технику по лучшим ценам — iPhone, MacBook, PlayStation, Dyson и многое другое.',
-          '',
-          '📍 Мы работаем:',
-          '   Барклая 8, ТЦ Горбушка, Павильон 202',
-          '   ⏰ Ежедневно с 11:00 до 20:00',
-          '',
-          '💬 Напишите что вас интересует — ответим быстро!',
-          '🛒 Или откройте каталог по кнопке ниже 👇',
-        ].join('\n')
-        if (webAppUrl) {
-          await telegram.sendMessage(from.id, welcomeText, {
-            reply_markup: {
-              inline_keyboard: [[{ text: '🛍 Открыть каталог', web_app: { url: webAppUrl } }]],
-            },
-          })
-        } else {
-          await telegram.sendMessage(from.id, welcomeText)
-        }
+        // Telegram принимает только одну разметку на сообщение: старую
+        // reply-клавиатуру снимаем отдельно, чтобы весь текст остался с кнопкой.
+        if (isStart) await telegram.sendMessage(from.id, 'Главное меню', Markup.removeKeyboard())
+        await sendClientWelcome(telegram, from.id)
       } catch { /* ignore: user may have blocked bot */ }
     }
 
@@ -1438,7 +1425,7 @@ async function handleAIResponse(
     // Отправляем клиенту автоматически
     const client = await prisma.client.findUnique({ where: { id: clientId } })
     if (client?.source === 'telegram' && client.externalId) {
-      await telegram.sendMessage(client.externalId, safeAiText)
+      await telegram.sendMessage(client.externalId, safeAiText, Markup.removeKeyboard())
     }
     await prisma.message.create({
       data: { clientId, direction: 'out', text: safeAiText, source: 'telegram' },
@@ -1529,7 +1516,7 @@ async function handleManagerReply(
   if (!client) return
 
   if (client.source === 'telegram' && client.externalId) {
-    await ctx.telegram.sendMessage(client.externalId, text)
+    await ctx.telegram.sendMessage(client.externalId, text, Markup.removeKeyboard())
   } else if (client.source === 'avito' && client.externalId) {
     try {
       const { sendAvitoMessage } = await import('../lib/avito')
